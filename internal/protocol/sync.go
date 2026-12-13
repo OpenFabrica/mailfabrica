@@ -9,50 +9,6 @@ import (
 	"strings"
 )
 
-// Sync 保留一次性同步接口，供命令行、测试和非流式调用使用。
-func (n Network) Sync(ctx context.Context, a mail.Account, p string, limit, prefetch uint32, known ...map[string]KnownFolder) ([]FolderResult, error) {
-	options := SyncOptions{Limit: limit, Prefetch: prefetch}
-	if len(known) > 0 {
-		options.Known = known[0]
-	}
-	results := []FolderResult{}
-	positions := map[string]int{}
-	_, err := n.SyncStream(ctx, a, p, options, func(update SyncUpdate) error {
-		if !update.BodyOnly {
-			i, ok := positions[update.Folder.Path]
-			if !ok {
-				i = len(results)
-				positions[update.Folder.Path] = i
-				results = append(results, FolderResult{Messages: []mail.Message{}, Raw: map[uint32][]byte{}})
-			}
-			result := &results[i]
-			result.Folder, result.UIDs = update.Folder, update.UIDs
-			byUID := map[uint32]int{}
-			for i, message := range result.Messages {
-				byUID[message.Key.UID] = i
-			}
-			for _, message := range update.Messages {
-				if i, ok := byUID[message.Key.UID]; ok {
-					result.Messages[i] = message
-				} else {
-					byUID[message.Key.UID] = len(result.Messages)
-					result.Messages = append(result.Messages, message)
-				}
-			}
-			return nil
-		}
-		i, ok := positions[update.Folder.Path]
-		if !ok {
-			return fmt.Errorf("正文缺少邮件头")
-		}
-		for uid, raw := range update.Raw {
-			results[i].Raw[uid] = raw
-		}
-		return nil
-	})
-	return results, err
-}
-
 // SyncStream 优先收件箱，逐文件夹发布头部快照，再补充正文；快速模式不刷新历史标记。
 func (Network) SyncStream(ctx context.Context, a mail.Account, password string, options SyncOptions, emit func(SyncUpdate) error) ([]mail.Folder, error) {
 	limit, prefetch := options.Limit, options.Prefetch
@@ -62,24 +18,10 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 	}
 	defer close()
 
-	wanted := func(f mail.Folder) bool {
-		if options.InboxOnly {
-			return f.Role == "inbox"
-		}
-		if len(options.FolderPaths) == 0 {
-			return true
-		}
-		for _, path := range options.FolderPaths {
-			if f.Path == path {
-				return true
-			}
-		}
-		return false
-	}
 	list := []*imap.MailboxInfo{}
 	if options.InboxOnly || len(options.FolderPaths) > 0 {
 		for _, f := range options.Folders {
-			if f.Selectable && wanted(f) {
+			if f.Selectable && options.Includes(f) {
 				list = append(list, &imap.MailboxInfo{Name: f.Path})
 			}
 		}
@@ -113,7 +55,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 				c.Terminate()
 				return nil, fmt.Errorf("文件夹超过 2000 个")
 			}
-			if wanted(mail.Folder{Path: f.Name, Role: mail.FolderRole(f.Name, f.Attributes)}) {
+			if options.Includes(mail.Folder{Path: f.Name, Role: mail.FolderRole(f.Name, f.Attributes)}) {
 				list = append(list, f)
 			}
 		}
@@ -137,7 +79,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 			}
 		}
 		delim := f.Delimiter
-		fr := FolderResult{Folder: mail.Folder{Account: a.ID, Path: f.Name, Delimiter: &delim, Role: mail.FolderRole(f.Name, f.Attributes), Selectable: selectable}, Messages: []mail.Message{}, UIDs: []uint32{}, Raw: map[uint32][]byte{}}
+		fr := SyncUpdate{Folder: mail.Folder{Account: a.ID, Path: f.Name, Delimiter: &delim, Role: mail.FolderRole(f.Name, f.Attributes), Selectable: selectable}, Messages: []mail.Message{}, UIDs: []uint32{}, Raw: map[uint32][]byte{}}
 
 		if options.InboxOnly || len(options.FolderPaths) > 0 {
 			for _, known := range options.Folders {
@@ -148,7 +90,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 			}
 		}
 		if !selectable {
-			if err := emit(SyncUpdate{FolderResult: fr}); err != nil {
+			if err := emit(fr); err != nil {
 				return nil, err
 			}
 			out = append(out, fr.Folder)
@@ -174,7 +116,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 			start = 0
 		}
 		if len(ids) == 0 {
-			if err := emit(SyncUpdate{FolderResult: fr}); err != nil {
+			if err := emit(fr); err != nil {
 				return nil, err
 			}
 			out = append(out, fr.Folder)
@@ -201,7 +143,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 			newIDs = newIDs[len(newIDs)-int(limit):]
 		}
 		// 先核对删除与 UIDVALIDITY，保留已有索引；新邮件与历史标记随后按批合并。
-		if err := emit(SyncUpdate{FolderResult: fr}); err != nil {
+		if err := emit(fr); err != nil {
 			return nil, err
 		}
 		for end := len(newIDs); end > 0; {
@@ -254,7 +196,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 			}
 
 			// 每批最多 100 封，较新的邮件先显示；不等整文件夹或正文下载。
-			if err := emit(SyncUpdate{FolderResult: fr}); err != nil {
+			if err := emit(fr); err != nil {
 				return nil, err
 			}
 			fr.Messages = []mail.Message{}
@@ -295,7 +237,7 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 				if e = <-done; e != nil {
 					return nil, e
 				}
-				if err := emit(SyncUpdate{FolderResult: fr}); err != nil {
+				if err := emit(fr); err != nil {
 					return nil, err
 				}
 				fr.Messages = []mail.Message{}
@@ -315,8 +257,8 @@ func (Network) SyncStream(ctx context.Context, a mail.Account, password string, 
 			if total > 200<<20 {
 				return nil, fmt.Errorf("单文件夹预取超过 200 MiB")
 			}
-			body := FolderResult{Folder: fr.Folder, Raw: map[uint32][]byte{uid: raw}}
-			if err := emit(SyncUpdate{FolderResult: body, BodyOnly: true}); err != nil {
+			body := SyncUpdate{BodyOnly: true, Folder: fr.Folder, Raw: map[uint32][]byte{uid: raw}}
+			if err := emit(body); err != nil {
 				return nil, err
 			}
 		}

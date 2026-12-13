@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// aiConfig 计算实际接口配置，密钥仅返回是否存在。
-func (s *Session) aiConfig() (Params, error) {
+// aiSettings 合并服务默认值，每次查询或发起请求只读取一次凭据。
+func (s *Session) aiSettings() (assist.Config, string, error) {
 	provider := str(s.prefs, "aiProvider")
 	base := strings.TrimRight(str(s.prefs, "aiBaseUrl"), "/")
 	model := str(s.prefs, "aiModel")
@@ -20,12 +20,58 @@ func (s *Session) aiConfig() (Params, error) {
 			model = "claude-opus-5-5"
 		}
 	}
-	key, e := s.secrets.Get("ai:api-key")
-	if e != nil {
-		return nil, e
+	key, err := s.secrets.Get("ai:api-key")
+	return assist.Config{Provider: provider, BaseURL: base, Model: model}, key, err
+}
+
+// aiReady 允许使用无需密钥的本地 OpenAI 兼容服务。
+func aiReady(c assist.Config, key string) bool {
+	return assist.ValidateURL(c.BaseURL) == nil && c.Model != "" && (key != "" || c.Provider == "openai")
+}
+
+// aiConfig 只公开配置与密钥是否存在，不将凭据写入响应。
+func (s *Session) aiConfig() (Params, error) {
+	c, key, err := s.aiSettings()
+	if err != nil {
+		return nil, err
 	}
-	valid := assist.ValidateURL(base) == nil && model != ""
-	return Params{"provider": provider, "baseUrl": str(s.prefs, "aiBaseUrl"), "model": str(s.prefs, "aiModel"), "effectiveUrl": base, "effectiveModel": model, "hasKey": key != "", "ready": valid && (key != "" || provider == "openai")}, nil
+	return Params{"provider": c.Provider, "baseUrl": str(s.prefs, "aiBaseUrl"), "model": str(s.prefs, "aiModel"), "effectiveUrl": c.BaseURL, "effectiveModel": c.Model, "hasKey": key != "", "ready": aiReady(c, key)}, nil
+}
+
+// aiRequest 未配置时拒绝启动任务。
+func (s *Session) aiRequest() (assist.Config, string, error) {
+	c, key, err := s.aiSettings()
+	if err == nil && !aiReady(c, key) {
+		err = fmt.Errorf("请先配置 AI 服务")
+	}
+	return c, key, err
+}
+
+// aiText 是翻译和主题汇总共用的对外结果。
+type aiText struct {
+	Busy  bool    `json:"busy"`
+	Text  *string `json:"text"`
+	Error *string `json:"error"`
+}
+
+// launchText 让任务结果与忙碌状态在同一把会话锁内发布，包括服务失败。
+func (s *Session) launchText(id string, result *aiText, work func(context.Context) (string, error)) error {
+	result.Busy = true
+	var text string
+	var failure error
+	return s.launch(id, func(ctx context.Context) (any, error) {
+		text, failure = work(ctx)
+		return nil, nil
+	}, func(any) error {
+		result.Busy = false
+		if failure != nil {
+			message := failure.Error()
+			result.Error = &message
+			return failure
+		}
+		result.Text = &text
+		return nil
+	})
 }
 
 // ownBodyEnd 将签名和原文引用排除在 AI 改写范围之外。
@@ -140,14 +186,7 @@ func (s *Session) aiCommand(id string, p Params) (any, error) {
 		c.Dirty = true
 		return nil, nil
 	}
-	config, e := s.aiConfig()
-	if e != nil {
-		return nil, e
-	}
-	if config["ready"] != true {
-		return nil, fmt.Errorf("请先配置 AI 服务")
-	}
-	key, e := s.secrets.Get("ai:api-key")
+	config, key, e := s.aiRequest()
 	if e != nil {
 		return nil, e
 	}
@@ -195,10 +234,10 @@ func (s *Session) aiCommand(id string, p Params) (any, error) {
 		}
 		messageKey = k.String()
 		prompt = "为以下邮件写一条简短回复。\n要求: " + str(p, "instruction") + "\n原邮件:\n" + b.Text
-		s.aiReply = Params{"key": messageKey, "seq": s.revision + 1, "busy": true, "text": nil, "error": nil}
+		s.aiReply = Params{"key": messageKey, "seq": s.status.Revision + 1, "busy": true, "text": nil, "error": nil}
 	}
 	return nil, s.launch(jobID, func(ctx context.Context) (any, error) {
-		text, err := assist.Complete(ctx, assist.Config{Provider: str(config, "provider"), BaseURL: str(config, "effectiveUrl"), Model: str(config, "effectiveModel")}, key, prompt)
+		text, err := assist.Complete(ctx, config, key, prompt)
 		if err != nil {
 			s.mu.Lock()
 			if c, ok := s.composes[composeID]; ok {
@@ -207,7 +246,7 @@ func (s *Session) aiCommand(id string, p Params) (any, error) {
 				c.AIError = &msg
 			}
 			if composeID == 0 {
-				s.aiReply = Params{"key": messageKey, "seq": s.revision + 1, "busy": false, "error": err.Error()}
+				s.aiReply = Params{"key": messageKey, "seq": s.status.Revision + 1, "busy": false, "error": err.Error()}
 			}
 			s.mu.Unlock()
 		}
@@ -228,7 +267,7 @@ func (s *Session) aiCommand(id string, p Params) (any, error) {
 				}
 			}
 		} else {
-			s.aiReply = Params{"key": messageKey, "seq": s.revision + 1, "busy": false, "text": text, "error": nil}
+			s.aiReply = Params{"key": messageKey, "seq": s.status.Revision + 1, "busy": false, "text": text, "error": nil}
 		}
 		return nil
 	})

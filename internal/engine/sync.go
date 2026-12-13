@@ -18,25 +18,14 @@ func (s *Session) startSyncMode(account string, inboxOnly bool) (any, error) {
 
 // startSyncFolders 变更后只核对源目录和目标目录，避免角标等待无关文件夹或正文下载。
 func (s *Session) startSyncFolders(account string, inboxOnly bool, paths []string) (any, error) {
-	wanted := func(folder mail.Folder) bool {
-		if inboxOnly {
-			return folder.Role == "inbox"
-		}
-		if len(paths) == 0 {
-			return true
-		}
-		for _, path := range paths {
-			if path == folder.Path {
-				return true
-			}
-		}
-		return false
-	}
 	started := 0
+	tasks := []string{}
 	for _, a := range s.Store.Accounts {
 		if account != "" && a.ID != account {
 			continue
 		}
+		// 同账户已有同步时复用该任务，远程调用仍需等它完成。
+		tasks = append(tasks, a.ID)
 		if s.busy[a.ID] {
 			continue
 		}
@@ -50,8 +39,9 @@ func (s *Session) startSyncFolders(account string, inboxOnly bool, paths []strin
 		}
 		prefetch := uint32(number(s.prefs, "prefetch", 50))
 		known := map[string]protocol.KnownFolder{}
-		for _, folder := range s.Store.Folders[a.ID] {
-			if !wanted(folder) {
+		options := protocol.SyncOptions{Limit: limit, Prefetch: prefetch, Known: known, Folders: append([]mail.Folder{}, s.Store.Folders[a.ID]...), InboxOnly: inboxOnly, FolderPaths: append([]string{}, paths...)}
+		for _, folder := range options.Folders {
+			if !options.Includes(folder) {
 				continue
 			}
 			idx, err := s.Store.Index(a.ID, folder.Path)
@@ -65,7 +55,6 @@ func (s *Session) startSyncFolders(account string, inboxOnly bool, paths []strin
 			known[folder.Path] = protocol.KnownFolder{UIDValidity: idx.UIDValidity, Messages: messages}
 		}
 
-		options := protocol.SyncOptions{Limit: limit, Prefetch: prefetch, Known: known, Folders: append([]mail.Folder{}, s.Store.Folders[a.ID]...), InboxOnly: inboxOnly, FolderPaths: append([]string{}, paths...)}
 		if len(paths) > 0 {
 			options.Prefetch = 0
 		}
@@ -82,24 +71,7 @@ func (s *Session) startSyncFolders(account string, inboxOnly bool, paths []strin
 				s.touch()
 				return nil
 			}
-			if remote, ok := s.remote.(protocol.StreamingRemote); ok {
-				return remote.SyncStream(ctx, a, password, options, emit)
-			}
-			results, err := s.remote.Sync(ctx, a, password, limit, prefetch, known)
-			if err != nil {
-				return nil, err
-			}
-			folders := []mail.Folder{}
-			for _, fr := range results {
-				if !wanted(fr.Folder) {
-					continue
-				}
-				if err = emit(protocol.SyncUpdate{FolderResult: fr}); err != nil {
-					return nil, err
-				}
-				folders = append(folders, fr.Folder)
-			}
-			return folders, nil
+			return s.remote.SyncStream(ctx, a, password, options, emit)
 		}, func(v any) error {
 			folders, ok := v.([]mail.Folder)
 			if !ok {
@@ -123,7 +95,7 @@ func (s *Session) startSyncFolders(account string, inboxOnly bool, paths []strin
 			return nil, e
 		}
 	}
-	return Params{"started": started}, nil
+	return Params{"started": started, "tasks": tasks}, nil
 }
 
 // openBody 优先读缓存，仅缺少原文时后台下载。
@@ -187,9 +159,8 @@ func (s *Session) openBody(k mail.Key) error {
 }
 
 // applySyncFolder 在会话锁内逐文件夹发布邮件头；正文补充不覆盖期间产生的标记。
-func (s *Session) applySyncFolder(account string, update protocol.SyncUpdate) error {
-	fr := update.FolderResult
-	if update.BodyOnly {
+func (s *Session) applySyncFolder(account string, fr protocol.SyncUpdate) error {
+	if fr.BodyOnly {
 		idx, err := s.Store.Index(account, fr.Folder.Path)
 		if err != nil {
 			return err

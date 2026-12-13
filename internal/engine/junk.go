@@ -97,14 +97,7 @@ func (s *Session) scanJunk(p Params) (any, error) {
 	if limit < 1 || limit > 200 {
 		return nil, fmt.Errorf("limit 必须在 1–200 之间")
 	}
-	config, err := s.aiConfig()
-	if err != nil {
-		return nil, err
-	}
-	if config["ready"] != true {
-		return nil, fmt.Errorf("请先配置 AI 服务")
-	}
-	key, err := s.secrets.Get("ai:api-key")
+	config, key, err := s.aiRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -134,7 +127,7 @@ func (s *Session) scanJunk(p Params) (any, error) {
 	if str(s.prefs, "language") == "en" {
 		language = "Write reason in English."
 	}
-	assistConfig := assist.Config{Provider: str(config, "provider"), BaseURL: str(config, "effectiveUrl"), Model: str(config, "effectiveModel")}
+
 	result := &JunkScan{Busy: true, Scanned: len(items), Candidates: []JunkCandidate{}}
 	s.aiJunk = result
 	err = s.launch("ai:junk", func(ctx context.Context) (any, error) {
@@ -152,7 +145,7 @@ func (s *Session) scanJunk(p Params) (any, error) {
 					result.Current = batch[0].Subject
 					s.touch()
 					s.mu.Unlock()
-					text, err := assist.ClassifyJunk(ctx, assistConfig, key, junkPrompt(language, batch))
+					text, err := assist.ClassifyJunk(ctx, config, key, junkPrompt(language, batch))
 					var found []JunkCandidate
 					if err == nil {
 						found, err = parseJunk(text, batch)

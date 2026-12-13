@@ -17,9 +17,7 @@ import (
 type GroupSummary struct {
 	Group string   `json:"group"`
 	Keys  []string `json:"keys"`
-	Busy  bool     `json:"busy"`
-	Text  *string  `json:"text"`
-	Error *string  `json:"error"`
+	aiText
 }
 
 // groupRow 查找明确的聚合组；非聚合邮件不能运行组内操作。
@@ -55,20 +53,13 @@ func (s *Session) summarizeGroup(p Params) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if s.aiGroupSummary != nil && s.aiGroupSummary.Busy {
+	if s.busy["ai:group"] {
 		return nil, fmt.Errorf("AI 正在汇总，请稍后再试")
 	}
 	if len(row.Keys) > 200 {
 		return nil, fmt.Errorf("单次最多汇总 200 封邮件")
 	}
-	config, err := s.aiConfig()
-	if err != nil {
-		return nil, err
-	}
-	if config["ready"] != true {
-		return nil, fmt.Errorf("请先配置 AI 服务")
-	}
-	key, err := s.secrets.Get("ai:api-key")
+	config, key, err := s.aiRequest()
 	if err != nil {
 		return nil, err
 	}
@@ -104,61 +95,39 @@ func (s *Session) summarizeGroup(p Params) (any, error) {
 		items = append(items, item)
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].Meta.Date < items[j].Meta.Date })
-	result := &GroupSummary{Group: *row.Group, Keys: append([]string{}, row.Keys...), Busy: true}
+	result := &GroupSummary{Group: *row.Group, Keys: append([]string{}, row.Keys...)}
 	s.aiGroupSummary = result
 	language := "请使用简体中文。"
 	if str(s.prefs, "language") == "en" {
 		language = "Respond in English."
 	}
-	err = s.launch("ai:group", func(ctx context.Context) (any, error) {
-		text, err := func() (string, error) {
-			var prompt strings.Builder
-			prompt.WriteString(language + "\n以下是同一主题组的全部邮件，按时间从早到晚排列。请汇总并在相关结论后标明邮件编号。\n")
-			for i, item := range items {
-				body := item.Text
-				if body == nil {
-					raw, err := func() ([]byte, error) {
-						item.Lock.Lock()
-						defer item.Lock.Unlock()
-						return s.remote.Fetch(ctx, item.Account, item.Password, item.Meta.Key)
-					}()
-					if err != nil {
-						return "", fmt.Errorf("第 %d 封邮件正文读取失败：%w", i+1, err)
-					}
-					parsed, err := protocol.Parse(raw)
-					if err != nil {
-						return "", err
-					}
-					body = &parsed.Text
+	err = s.launchText("ai:group", &result.aiText, func(ctx context.Context) (string, error) {
+
+		var prompt strings.Builder
+		prompt.WriteString(language + "\n以下是同一主题组的全部邮件，按时间从早到晚排列。请汇总并在相关结论后标明邮件编号。\n")
+		for i, item := range items {
+			body := item.Text
+			if body == nil {
+				raw, err := func() ([]byte, error) {
+					item.Lock.Lock()
+					defer item.Lock.Unlock()
+					return s.remote.Fetch(ctx, item.Account, item.Password, item.Meta.Key)
+				}()
+				if err != nil {
+					return "", fmt.Errorf("第 %d 封邮件正文读取失败：%w", i+1, err)
 				}
-				if prompt.Len()+len(*body)+len(item.Meta.Subject)+len(item.Meta.From.Name)+len(item.Meta.From.Email)+200 > 512*1024 {
-					return "", fmt.Errorf("邮件正文总量超过 512 KiB，无法一次汇总全部内容")
+				parsed, err := protocol.Parse(raw)
+				if err != nil {
+					return "", err
 				}
-				fmt.Fprintf(&prompt, "\n--- 邮件 %d ---\n发件人：%s\n时间：%s\n主题：%s\n正文：\n%s\n", i+1, item.Meta.From.Display(), time.Unix(item.Meta.Date, 0).Format(time.RFC3339), item.Meta.Subject, *body)
+				body = &parsed.Text
 			}
-			return assist.Summarize(ctx, assist.Config{Provider: str(config, "provider"), BaseURL: str(config, "effectiveUrl"), Model: str(config, "effectiveModel")}, key, prompt.String())
-		}()
-		if err != nil {
-			s.mu.Lock()
-			result.Busy = false
-			message := err.Error()
-			result.Error = &message
-			s.mu.Unlock()
+			if prompt.Len()+len(*body)+len(item.Meta.Subject)+len(item.Meta.From.Name)+len(item.Meta.From.Email)+200 > 512*1024 {
+				return "", fmt.Errorf("邮件正文总量超过 512 KiB，无法一次汇总全部内容")
+			}
+			fmt.Fprintf(&prompt, "\n--- 邮件 %d ---\n发件人：%s\n时间：%s\n主题：%s\n正文：\n%s\n", i+1, item.Meta.From.Display(), time.Unix(item.Meta.Date, 0).Format(time.RFC3339), item.Meta.Subject, *body)
 		}
-		return text, err
-	}, func(value any) error {
-		result.Busy = false
-		text, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("AI 汇总结果无效")
-		}
-		result.Text = &text
-		return nil
+		return assist.Summarize(ctx, config, key, prompt.String())
 	})
-	if err != nil {
-		result.Busy = false
-		message := err.Error()
-		result.Error = &message
-	}
 	return result, err
 }

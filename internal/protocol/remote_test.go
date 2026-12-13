@@ -14,6 +14,18 @@ import (
 	"time"
 )
 
+// syncBatches 记录实际收到的批次，不合并正文事件，以便断言增量收信没有再次下载。
+func syncBatches(ctx context.Context, remote Network, a mail.Account, options SyncOptions) ([]SyncUpdate, error) {
+	var batches []SyncUpdate
+	_, err := remote.SyncStream(ctx, a, "password", options, func(u SyncUpdate) error {
+		if len(u.Messages) > 0 || u.BodyOnly {
+			batches = append(batches, u)
+		}
+		return nil
+	})
+	return batches, err
+}
+
 // testIMAP 启动真正 TCP IMAP 服务，所有账户与原文都只在内存。
 func testIMAP(t *testing.T) (mail.Account, Network) {
 	t.Helper()
@@ -40,11 +52,11 @@ func TestNetworkIMAPRoundTrip(t *testing.T) {
 	if e := remote.Verify(ctx, a, "wrong"); e == nil {
 		t.Fatal("accepted wrong password")
 	}
-	folders, e := remote.Sync(ctx, a, "password", 500, 10)
+	folders, e := syncBatches(ctx, remote, a, SyncOptions{Limit: 500, Prefetch: 10})
 	if e != nil {
 		t.Fatal(e)
 	}
-	if len(folders) != 1 || len(folders[0].Messages) != 1 || folders[0].Messages[0].Key.UID != 6 {
+	if len(folders) != 2 || !folders[1].BodyOnly || len(folders[1].Raw[6]) == 0 || len(folders[0].Messages) != 1 || folders[0].Messages[0].Key.UID != 6 {
 		t.Fatalf("sync: %+v", folders)
 	}
 	key := mail.Key{Account: a.ID, Folder: "INBOX", UID: 6}
@@ -70,12 +82,15 @@ func TestNetworkIMAPRoundTrip(t *testing.T) {
 	if e = remote.Append(ctx, a, "password", "工作/草稿", built, []string{"\\Draft"}); e != nil {
 		t.Fatal(e)
 	}
-	folders, e = remote.Sync(ctx, a, "password", 500, 10)
+	folders, e = syncBatches(ctx, remote, a, SyncOptions{Limit: 500, Prefetch: 10})
 	if e != nil {
 		t.Fatal(e)
 	}
 	found, flagged, seen := false, false, false
 	for _, f := range folders {
+		if f.BodyOnly {
+			continue
+		}
 		if f.Folder.Path == "工作/草稿" && len(f.Messages) == 1 && f.Messages[0].Subject == "中文草稿" {
 			found = true
 		}
@@ -188,19 +203,22 @@ func TestIncrementalSync(t *testing.T) {
 	a, remote := testIMAP(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	first, e := remote.Sync(ctx, a, "password", 100, 10)
+	first, e := syncBatches(ctx, remote, a, SyncOptions{Limit: 100, Prefetch: 10})
 	if e != nil {
 		t.Fatal(e)
 	}
 	known := map[string]KnownFolder{}
 	for _, folder := range first {
+		if folder.BodyOnly {
+			continue
+		}
 		messages := map[uint32]mail.Message{}
 		for _, m := range folder.Messages {
 			messages[m.Key.UID] = m
 		}
 		known[folder.Folder.Path] = KnownFolder{UIDValidity: folder.Folder.UIDValidity, Messages: messages}
 	}
-	second, e := remote.Sync(ctx, a, "password", 100, 10, known)
+	second, e := syncBatches(ctx, remote, a, SyncOptions{Limit: 100, Prefetch: 10, Known: known})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -218,14 +236,14 @@ func TestNetworkChangeFolderSeen(t *testing.T) {
 	if err := remote.Append(ctx, a, "password", "INBOX", raw, nil); err != nil {
 		t.Fatal(err)
 	}
-	limited, err := remote.Sync(ctx, a, "password", 1, 0)
+	limited, err := syncBatches(ctx, remote, a, SyncOptions{Limit: 1, Prefetch: 0})
 	if err != nil || len(limited[0].Messages) != 1 {
 		t.Fatalf("limited sync: %v", err)
 	}
 	if err = remote.ChangeFolder(ctx, a, "password", "INBOX", "seen", ""); err != nil {
 		t.Fatal(err)
 	}
-	all, err := remote.Sync(ctx, a, "password", 500, 0)
+	all, err := syncBatches(ctx, remote, a, SyncOptions{Limit: 500, Prefetch: 0})
 	if err != nil {
 		t.Fatal(err)
 	}

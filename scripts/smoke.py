@@ -3,6 +3,8 @@
 from pathlib import Path
 import base64
 import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Event, Thread
 import socket
 import subprocess
 import tempfile
@@ -13,18 +15,42 @@ import urllib.request
 ROOT = Path(__file__).resolve().parent.parent
 
 
+class LocalAI(BaseHTTPRequestHandler):
+    """只在本机返回固定译文，验证宿主实际发出的请求。"""
+
+    started = Event()
+    release = Event()
+
+    def do_POST(self):
+        """校验模拟密钥与原邮件，避免空请求也能通过。"""
+        data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.headers.get('Authorization') != 'Bearer demo-secret' or '下周产品评审安排' not in data['messages'][-1]['content']:
+            self.send_error(400)
+            return
+        self.started.set()
+        if not self.release.wait(10):
+            self.send_error(504)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"choices":[{"message":{"content":"Product review"}}]}')
+
+
 def main():
     """所有数据在临时目录中，退出时回收自己启动的进程。"""
     with socket.socket() as available:
         available.bind(('127.0.0.1', 0))
         port = available.getsockname()[1]
+        with socket.socket() as control:
+            control.bind(('127.0.0.1', 0))
+            control_port = str(control.getsockname()[1])
     executable = ROOT / 'dist' / 'mailfabrica'
     if not executable.exists():
         executable = executable.with_suffix('.exe')
     with tempfile.TemporaryDirectory(prefix='mailfabrica-smoke-') as temporary:
         directory = Path(temporary)
         with (directory / 'server.log').open('wb') as log:
-            process = subprocess.Popen([str(executable), '--demo', '--data', str(directory / 'mail'), '--web', str(port)], stdout=log, stderr=log)
+            process = subprocess.Popen([str(executable), '--demo', '--data', str(directory / 'mail'), '--web', str(port), '--control', control_port], stdout=log, stderr=log)
         endpoint = f'http://127.0.0.1:{port}/api/'
 
         def call(method, args):
@@ -68,6 +94,35 @@ def main():
             settle()
             message = execute('message.get', {'key': 'demo-mailfabrica-dev/1/INBOX'})
             assert message['state'] == 'ready' and message['body']['html']
+            key = 'demo-mailfabrica-dev/1/INBOX'
+            for inbox_only in (True, False):
+                execute('mail.sync', {'inboxOnly': inbox_only})
+                assert settle()['view']['focused'] == key
+                assert execute('message.get', {'key': key})['body'] == message['body']
+            assert execute('message.search', {'query': '产品评审'})['messages']
+            assert execute('contacts.suggest', {'query': 'demo'})[0]['email'] == 'demo@mailfabrica.dev'
+            with HTTPServer(('127.0.0.1', 0), LocalAI) as server:
+                config = execute('ai.config', {'provider': 'openai', 'model': 'local', 'apiKey': 'demo-secret',
+                                               'baseUrl': f'http://127.0.0.1:{server.server_port}'})
+                assert config['ready'] and 'demo-secret' not in json.dumps(config)
+                server.timeout = 5
+                worker = Thread(target=server.handle_request)
+                worker.start()
+                try:
+                    execute('ai.translate', {'key': key, 'language': 'en'})
+                    assert LocalAI.started.wait(5)
+                    # 收信必须独立完成，不应等待无关的翻译任务。
+                    cli = executable.with_name('mailfabrica-cli' + executable.suffix)
+                    sync = subprocess.run([str(cli), '--control', control_port, 'exec', 'mail.sync',
+                                           '{"account":"demo-mailfabrica-dev"}'], check=True, timeout=5, capture_output=True)
+                    assert json.loads(sync.stdout)['tasks'] == ['demo-mailfabrica-dev']
+                finally:
+                    LocalAI.release.set()
+                    worker.join()
+                snapshot = settle()
+                assert snapshot['aiTranslation']['text'] == 'Product review'
+                assert not snapshot['aiTranslation']['busy'] and snapshot['view']['focused'] == key
+                assert 'demo-secret' not in json.dumps(execute('ai.status'))
             compose = execute('compose.reply', {'background': True})['id']
             execute('compose.setHtml', {'id': compose, 'html': '<p>你好，<strong>收到🙂</strong></p>'})
             execute('compose.attach', {'id': compose, 'name': '验证.txt', 'base64': base64.b64encode('真实附件'.encode()).decode()})
@@ -86,7 +141,7 @@ def main():
             days = execute('calendar.days', {'since': '2026-10-01', 'until': '2026-10-31'})
             assert len(days['days']) == 31 and days['supported'] is False
             assert all(day['lunar'] for day in days['days'])
-            print('PASS: Go host -> command engine -> store -> MIME send -> sent mailbox -> invoice files -> calendar')
+            print('PASS: Go host -> sync/search -> contacts -> concurrent CLI sync + AI -> command engine -> store -> MIME send -> sent mailbox -> invoice files -> calendar')
         finally:
             process.terminate()
             try:

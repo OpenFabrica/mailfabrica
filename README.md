@@ -40,7 +40,7 @@ A desktop email client built with **Go and Wails v3**, with React, TypeScript an
 ### Contacts and correspondence history
 
 - Add, list and remove contacts.
-- Prefix matching by name or email across saved contacts, accounts and cached correspondence, with weighted Trie ranking and address deduplication.
+- Prefix matching by name or email across saved contacts, accounts and cached correspondence, with ranking by recent correspondence and frequency and address deduplication.
 - Open correspondence history from the reading pane's **Mail history** button, sender/recipient names or the contact list.
 - Search across all accounts by default, with an account filter, month groups, incoming/outgoing markers and source folders.
 - Deduplicate copies by Message-ID, load additional pages, refresh, open the original message or write to the contact.

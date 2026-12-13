@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/openfabrica/mailfabrica/internal/mail"
 	"github.com/openfabrica/mailfabrica/internal/protocol"
@@ -16,30 +17,14 @@ type slowBodyRemote struct {
 	release chan struct{}
 }
 
-// Sync 模拟旧的一次性同步：只有正文完成后才返回邮件头。
-func (r *slowBodyRemote) Sync(ctx context.Context, a mail.Account, p string, l, n uint32, k ...map[string]protocol.KnownFolder) ([]protocol.FolderResult, error) {
-	close(r.headers)
-	select {
-	case <-r.release:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	return r.Remote.Sync(ctx, a, p, l, n, k...)
-}
-
 // SyncStream 模拟分阶段同步：先发布邮件头，再等待正文。
 func (r *slowBodyRemote) SyncStream(ctx context.Context, a mail.Account, p string, o protocol.SyncOptions, emit func(protocol.SyncUpdate) error) ([]mail.Folder, error) {
-	results, err := r.Remote.Sync(ctx, a, p, o.Limit, 0, o.Known)
+	folders, err := r.Remote.SyncStream(ctx, a, p, o, func(u protocol.SyncUpdate) error {
+		u.Raw = nil
+		return emit(u)
+	})
 	if err != nil {
 		return nil, err
-	}
-	folders := []mail.Folder{}
-	for _, fr := range results {
-		folders = append(folders, fr.Folder)
-		fr.Raw = nil
-		if err = emit(protocol.SyncUpdate{FolderResult: fr}); err != nil {
-			return nil, err
-		}
 	}
 	close(r.headers)
 	select {
@@ -157,7 +142,7 @@ func TestBodyPatchPreservesFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = s.applySyncFolder(key.Account, protocol.SyncUpdate{BodyOnly: true, FolderResult: protocol.FolderResult{Folder: mail.Folder{Path: key.Folder, UIDValidity: idx.UIDValidity}, Raw: map[uint32][]byte{key.UID: raw}}})
+	err = s.applySyncFolder(key.Account, protocol.SyncUpdate{BodyOnly: true, Folder: mail.Folder{Path: key.Folder, UIDValidity: idx.UIDValidity}, Raw: map[uint32][]byte{key.UID: raw}})
 	if err != nil || len(idx.Messages) != 11 || !idx.Messages[0].Flags.Seen {
 		t.Fatalf("body patch changed state: %v", err)
 	}
@@ -168,18 +153,9 @@ type headerFailureRemote struct{ protocol.Remote }
 
 // SyncStream 将一份已取到的头部交给引擎后返回错误。
 func (r headerFailureRemote) SyncStream(ctx context.Context, a mail.Account, p string, o protocol.SyncOptions, emit func(protocol.SyncUpdate) error) ([]mail.Folder, error) {
-	results, err := r.Remote.Sync(ctx, a, p, o.Limit, 0, o.Known)
-	if err != nil {
+	o.InboxOnly = true
+	if _, err := r.Remote.SyncStream(ctx, a, p, o, emit); err != nil {
 		return nil, err
-	}
-	for _, fr := range results {
-		if fr.Folder.Role == "inbox" {
-			fr.Raw = nil
-			if err = emit(protocol.SyncUpdate{FolderResult: fr}); err != nil {
-				return nil, err
-			}
-			break
-		}
 	}
 	return nil, fmt.Errorf("后续文件夹连接中断")
 }
@@ -220,7 +196,7 @@ func TestSyncBatchesUpdateCounts(t *testing.T) {
 		}
 	}
 	uids = append(uids, 100, 101)
-	first := protocol.SyncUpdate{FolderResult: protocol.FolderResult{Folder: folder, UIDs: uids, Messages: []mail.Message{{Key: mail.Key{Account: account, Folder: "INBOX", UID: 100}, Subject: "first increment"}}}}
+	first := protocol.SyncUpdate{Folder: folder, UIDs: uids, Messages: []mail.Message{{Key: mail.Key{Account: account, Folder: "INBOX", UID: 100}, Subject: "first increment"}}}
 	for i := 0; i < 2; i++ {
 		if err = s.applySyncFolder(account, first); err != nil {
 			t.Fatal(err)
@@ -276,7 +252,7 @@ func (r *scopedMutationRemote) SyncStream(ctx context.Context, a mail.Account, p
 		return nil, fmt.Errorf("核对范围错误: %v", paths)
 	}
 	r.checked = true
-	return r.Remote.(protocol.StreamingRemote).SyncStream(ctx, a, p, o, emit)
+	return r.Remote.SyncStream(ctx, a, p, o, emit)
 }
 
 // TestDeleteReconcilesOnlyAffectedFolders 验证删除不等无关文件夹的全量拉取，同时保留目录列表和计数。
@@ -289,5 +265,20 @@ func TestDeleteReconcilesOnlyAffectedFolders(t *testing.T) {
 	defer s.mu.Unlock()
 	if !remote.checked || len(s.status.Errors) != 0 || len(s.Store.Folders["demo-mailfabrica-dev"]) != 7 {
 		t.Fatalf("局部核对失败: checked=%v errors=%v", remote.checked, s.status.Errors)
+	}
+}
+
+// TestDemoMoveRestart 演示服务器由磁盘原文重建，局部核对不能只留下目标目录的索引。
+func TestDemoMoveRestart(t *testing.T) {
+	s := testSession(t)
+	executeTest(t, s, "message.move", Params{"keys": []string{"demo-mailfabrica-dev/1/INBOX"}, "folder": "Archive"})
+	reopened, err := NewManual(s.Store.Root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	var result struct{ State string }
+	if err := json.Unmarshal(executeTest(t, reopened, "message.get", Params{"key": "demo-mailfabrica-dev/1/Archive"}), &result); err != nil || result.State != "ready" {
+		t.Fatalf("移动后未能读取原文: %v %s", err, result.State)
 	}
 }

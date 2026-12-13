@@ -41,17 +41,21 @@ func (m *Memory) Put(a, f string, uid uint32, raw []byte, flags mail.Flags) {
 	m.Flags[key][uid] = flags
 }
 
-// Sync 返回一致的服务器快照。
-func (m *Memory) Sync(ctx context.Context, a mail.Account, _ string, _, _ uint32, _ ...map[string]KnownFolder) ([]FolderResult, error) {
+// snapshot 在锁内复制服务器数据，释放锁后再回调引擎。
+func (m *Memory) snapshot(ctx context.Context, a mail.Account, o SyncOptions) ([]SyncUpdate, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
-	out := []FolderResult{}
+	out := []SyncUpdate{}
 	for _, folder := range m.Folders[a.ID] {
+		if !o.Includes(folder) {
+			continue
+		}
+		known := o.Known[folder.Path]
 		key := memoryKey(a.ID, folder.Path)
-		fr := FolderResult{Folder: folder, Messages: []mail.Message{}, UIDs: []uint32{}, Raw: map[uint32][]byte{}}
+		fr := SyncUpdate{Folder: folder, Messages: []mail.Message{}, UIDs: []uint32{}, Raw: map[uint32][]byte{}}
 		fr.Folder.Total = uint32(len(m.Messages[key]))
 		fr.Folder.Unread = 0
 		for uid, raw := range m.Messages[key] {
@@ -65,7 +69,10 @@ func (m *Memory) Sync(ctx context.Context, a mail.Account, _ string, _, _ uint32
 			}
 			fr.Messages = append(fr.Messages, Metadata(mail.Key{Account: a.ID, Folder: folder.Path, UID: uid}, b, len(raw), flags))
 			fr.UIDs = append(fr.UIDs, uid)
-			fr.Raw[uid] = append([]byte{}, raw...)
+			// 演示服务器重启时靠本地原文恢复，局部核对也必须保存新 UID 的正文。
+			if _, exists := known.Messages[uid]; !exists || known.UIDValidity != folder.UIDValidity {
+				fr.Raw[uid] = append([]byte{}, raw...)
+			}
 		}
 		sort.Slice(fr.UIDs, func(i, j int) bool { return fr.UIDs[i] < fr.UIDs[j] })
 		out = append(out, fr)
@@ -242,45 +249,17 @@ func (m *Memory) ChangeFolder(ctx context.Context, a mail.Account, p, folder, op
 	return ctx.Err()
 }
 
-// SyncStream 让演示服务器走相同的头部、正文分阶段入口，并保留一次性 Sync 接口。
-func (m *Memory) SyncStream(ctx context.Context, a mail.Account, p string, o SyncOptions, emit func(SyncUpdate) error) ([]mail.Folder, error) {
-	results, err := m.Sync(ctx, a, p, o.Limit, o.Prefetch, o.Known)
+// SyncStream 逐目录发布演示数据，不在持锁期间回调。
+func (m *Memory) SyncStream(ctx context.Context, a mail.Account, _ string, o SyncOptions, emit func(SyncUpdate) error) ([]mail.Folder, error) {
+	results, err := m.snapshot(ctx, a, o)
 	if err != nil {
 		return nil, err
 	}
 	sort.SliceStable(results, func(i, j int) bool { return results[i].Folder.Role == "inbox" && results[j].Folder.Role != "inbox" })
 	folders := []mail.Folder{}
 	for _, fr := range results {
-		if o.InboxOnly && fr.Folder.Role != "inbox" {
-			continue
-		}
-		if len(o.FolderPaths) > 0 {
-			found := false
-			for _, path := range o.FolderPaths {
-				if path == fr.Folder.Path {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-		raw := fr.Raw
-		fr.Raw = map[uint32][]byte{}
-		if err = emit(SyncUpdate{FolderResult: fr}); err != nil {
+		if err = emit(fr); err != nil {
 			return nil, err
-		}
-		remaining := o.Prefetch
-		for i := len(fr.UIDs) - 1; i >= 0 && remaining > 0; i-- {
-			uid := fr.UIDs[i]
-			if _, ok := o.Known[fr.Folder.Path].Messages[uid]; ok {
-				continue
-			}
-			if err = emit(SyncUpdate{FolderResult: FolderResult{Folder: fr.Folder, Raw: map[uint32][]byte{uid: raw[uid]}}, BodyOnly: true}); err != nil {
-				return nil, err
-			}
-			remaining--
 		}
 		folders = append(folders, fr.Folder)
 	}

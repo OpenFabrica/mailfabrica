@@ -8,6 +8,7 @@ import (
 	"github.com/openfabrica/mailfabrica/internal/engine"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -110,6 +111,15 @@ func (b Backend) Execute(id string, p any) (json.RawMessage, error) {
 	if !wait[id] {
 		return result, nil
 	}
+	// 新桌面返回收信涉及的账户任务；旧桌面缺少该字段时沿用全局等待。
+	var syncResult struct {
+		Tasks []string `json:"tasks"`
+	}
+	if id == "mail.sync" {
+		if err := json.Unmarshal(result, &syncResult); err != nil {
+			return nil, err
+		}
+	}
 	deadline := time.Now().Add(150 * time.Second)
 	for time.Now().Before(deadline) {
 		statusRaw, err := b.Call("app.status", map[string]any{})
@@ -117,6 +127,7 @@ func (b Backend) Execute(id string, p any) (json.RawMessage, error) {
 			return nil, err
 		}
 		var state struct {
+			BusyTasks     []string    `json:"busyTasks"`
 			Busy          bool        `json:"busy"`
 			ErrorRevision uint64      `json:"errorRevision"`
 			Errors        [][2]string `json:"errors"`
@@ -124,7 +135,17 @@ func (b Backend) Execute(id string, p any) (json.RawMessage, error) {
 		if err = json.Unmarshal(statusRaw, &state); err != nil {
 			return nil, err
 		}
-		if !state.Busy {
+		if tasks := syncResult.Tasks; tasks != nil {
+			state.Busy = slices.ContainsFunc(state.BusyTasks, func(task string) bool { return slices.Contains(tasks, task) })
+			if !state.Busy {
+				for _, failure := range state.Errors {
+					if slices.Contains(tasks, failure[0]) {
+						return nil, fmt.Errorf("%s", failure[1])
+					}
+				}
+				return result, nil
+			}
+		} else if !state.Busy {
 			if state.ErrorRevision > before.Revision && len(state.Errors) > 0 {
 				return nil, fmt.Errorf("%s", state.Errors[len(state.Errors)-1][1])
 			}

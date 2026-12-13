@@ -51,15 +51,14 @@ func TestSyncPublishesHeaderBatches(t *testing.T) {
 	for uid := range cached.Messages {
 		total[uid] = true
 	}
-	results, err := remote.Sync(ctx, a, "password", 500, 0, map[string]KnownFolder{"INBOX": cached})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 1 {
-		t.Fatalf("分批结果被错误当作多个目录: %d", len(results))
-	}
-	for _, message := range results[0].Messages {
-		total[message.Key.UID] = true
+	folders, err := remote.SyncStream(ctx, a, "password", SyncOptions{Limit: 500, Known: map[string]KnownFolder{"INBOX": cached}}, func(u SyncUpdate) error {
+		for _, m := range u.Messages {
+			total[m.Key.UID] = true
+		}
+		return nil
+	})
+	if err != nil || len(folders) != 1 {
+		t.Fatalf("同步目录 %v: %v", folders, err)
 	}
 	if len(total) != 206 {
 		t.Fatalf("断线后跳过了未完成的旧批次: %d", len(total))

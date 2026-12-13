@@ -98,16 +98,23 @@ func TestLegacyEncodedMetadata(t *testing.T) {
 	}
 }
 
-// BenchmarkWeightedContactPrefix 使用一万条虚构联系人测量热索引的限量查询。
+// BenchmarkWeightedContactPrefix 使用一万条虚构联系人测量构建、常见前缀、稀有前缀和无匹配查询。
 func BenchmarkWeightedContactPrefix(b *testing.B) {
 	values := make([]mail.Contact, 10000)
 	for i := range values {
 		values[i] = mail.Contact{Name: fmt.Sprintf("Person %d", i), Email: fmt.Sprintf("person.%d@example.com", i), Last: int64(i)}
 	}
+	b.Run("build", func(b *testing.B) {
+		for b.Loop() {
+			buildContactIndex(0, values, nil, nil)
+		}
+	})
 	index := buildContactIndex(0, values, nil, nil)
-	index.search("person", 12)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		index.search("person", 12)
+	for _, query := range []string{"person", "person.1234", "missing"} {
+		b.Run(query, func(b *testing.B) {
+			for b.Loop() {
+				index.search(query, 12)
+			}
+		})
 	}
 }

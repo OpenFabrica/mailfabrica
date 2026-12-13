@@ -1,3 +1,4 @@
+import { useEmailTheme } from "./email-content";
 import { DeletionStatus } from "./deletion-status";
 import { t } from "./i18n";
 import { lazy, useEffect, useRef, useState } from "react";
@@ -106,15 +107,14 @@ export function App() {
     }>("compose.new", params);
     if (result) openCompose(result.id);
   };
+  const dark = useEmailTheme(state?.prefs.theme || "system");
   useEffect(() => {
-    if (!state) return;
-    const theme = String(state.prefs.theme || "system");
-    document.documentElement.dataset.theme = theme;
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
     document.documentElement.lang = en ? "en" : "zh-CN";
     document.title = standaloneID
       ? `${en ? "New message" : t("写邮件")} · MailFabrica`
       : "MailFabrica";
-  }, [state?.prefs.theme, en, standaloneID]);
+  }, [dark, en, standaloneID]);
   useEffect(() => {
     if (!nativeBridge) return;
     let stop: (() => void) | undefined;

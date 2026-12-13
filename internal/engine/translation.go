@@ -10,11 +10,9 @@ import (
 
 // Translation 保存单封邮件的译文，邮件键和目标语言固定于发起请求时。
 type Translation struct {
-	Key      string  `json:"key"`
-	Language string  `json:"language"`
-	Busy     bool    `json:"busy"`
-	Text     *string `json:"text"`
-	Error    *string `json:"error"`
+	Key      string `json:"key"`
+	Language string `json:"language"`
+	aiText
 }
 
 // translateMessage 只翻译已下载正文，不修改原文、已读状态或写信内容。
@@ -57,43 +55,15 @@ func (s *Session) translateMessage(p Params) (any, error) {
 	if len(body.Text)+len(meta.Subject) > 64*1024 {
 		return nil, fmt.Errorf("邮件文本超过 64 KiB，无法一次完整翻译")
 	}
-	config, err := s.aiConfig()
-	if err != nil {
-		return nil, err
-	}
-	if config["ready"] != true {
-		return nil, fmt.Errorf("请先配置 AI 服务")
-	}
-	key, err := s.secrets.Get("ai:api-key")
+	config, key, err := s.aiRequest()
 	if err != nil {
 		return nil, err
 	}
 	prompt := fmt.Sprintf("目标语言：%s\n请翻译以下邮件主题和完整正文。\n主题：%s\n正文：\n%s", target, meta.Subject, body.Text)
-	result := &Translation{Key: k.String(), Language: language, Busy: true}
+	result := &Translation{Key: k.String(), Language: language}
 	s.aiTranslation = result
-	err = s.launch("ai:translate", func(ctx context.Context) (any, error) {
-		text, err := assist.Translate(ctx, assist.Config{Provider: str(config, "provider"), BaseURL: str(config, "effectiveUrl"), Model: str(config, "effectiveModel")}, key, prompt)
-		if err != nil {
-			s.mu.Lock()
-			result.Busy = false
-			message := err.Error()
-			result.Error = &message
-			s.mu.Unlock()
-		}
-		return text, err
-	}, func(value any) error {
-		result.Busy = false
-		text, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("AI 翻译结果无效")
-		}
-		result.Text = &text
-		return nil
+	err = s.launchText("ai:translate", &result.aiText, func(ctx context.Context) (string, error) {
+		return assist.Translate(ctx, config, key, prompt)
 	})
-	if err != nil {
-		result.Busy = false
-		message := err.Error()
-		result.Error = &message
-	}
 	return result, err
 }

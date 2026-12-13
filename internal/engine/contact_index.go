@@ -1,7 +1,7 @@
 package engine
 
 import (
-	"container/heap"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -18,9 +18,6 @@ type indexedContact struct {
 
 // betterContact 按最近往来、次数、手工联系人和邮箱稳定排序，不使用任意混合权重。
 func betterContact(a, b *indexedContact) bool {
-	if b == nil {
-		return true
-	}
 	if a.value.Last != b.value.Last {
 		return a.value.Last > b.value.Last
 	}
@@ -33,18 +30,10 @@ func betterContact(a, b *indexedContact) bool {
 	return strings.ToLower(a.value.Email) < strings.ToLower(b.value.Email)
 }
 
-// contactTrieNode 缓存子树最高权重；终端列表只在首次查询该节点时排序。
-type contactTrieNode struct {
-	children map[rune]*contactTrieNode
-	best     *indexedContact
-	values   []*indexedContact
-	sorted   bool
-}
-
-// contactIndex 保留一次数据版本的加权前缀树，查询本身不扫描全部邮件。
+// contactIndex 按往来权重预排，每个邮箱只保留一条记录。
 type contactIndex struct {
 	revision uint64
-	root     contactTrieNode
+	entries  []*indexedContact
 }
 
 // contactTerms 为完整邮箱、姓名词和邮箱各段建立前缀入口；中文姓名支持给定名入口。
@@ -85,137 +74,20 @@ func contactTerms(name, email string) []string {
 	return result
 }
 
-// add 在每级节点保存子树的最佳联系人，供优先队列跳过低权重分支。
-func (n *contactTrieNode) add(term string, value *indexedContact) {
-	node := n
-	for _, r := range term {
-		if betterContact(value, node.best) {
-			node.best = value
-		}
-		if node.children == nil {
-			node.children = map[rune]*contactTrieNode{}
-		}
-		if node.children[r] == nil {
-			node.children[r] = &contactTrieNode{}
-		}
-		node = node.children[r]
-	}
-	if betterContact(value, node.best) {
-		node.best = value
-	}
-	node.values = append(node.values, value)
-	node.sorted = false
-}
-
-// contactCandidate 代表一个未展开子树或终端列表当前的最高权重候选。
-type contactCandidate struct {
-	node   *contactTrieNode
-	values []*indexedContact
-	offset int
-	best   *indexedContact
-}
-
-// contactQueue 按候选的最高权重执行 best-first 查询。
-type contactQueue []contactCandidate
-
-// Len 返回待访问候选数。
-func (q contactQueue) Len() int { return len(q) }
-
-// Less 保证最近往来的联系人优先弹出。
-func (q contactQueue) Less(i, j int) bool { return betterContact(q[i].best, q[j].best) }
-
-// Swap 交换堆节点。
-func (q contactQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
-
-// Push 接收内部类型的候选。
-func (q *contactQueue) Push(value any) {
-	candidate, ok := value.(contactCandidate)
-	if ok {
-		*q = append(*q, candidate)
-	}
-}
-
-// Pop 删除并返回堆末尾节点。
-func (q *contactQueue) Pop() any {
-	n := len(*q)
-	if n == 0 {
-		return nil
-	}
-	v := (*q)[n-1]
-	*q = (*q)[:n-1]
-	return v
-}
-
-// search 从前缀节点按最高权重展开，达到唯一邮箱数量后停止；多词须全部匹配。
+// search 按排名扫描预处理的检索词，所有词都匹配才计入限额。
 func (index *contactIndex) search(query string, limit int) []mail.Contact {
-	words := strings.Fields(strings.ToLower(strings.TrimSpace(query)))
-	prefix := ""
-	for _, word := range words {
-		if len(word) > len(prefix) {
-			prefix = word
-		}
-	}
-	node := &index.root
-	for _, r := range prefix {
-		node = node.children[r]
-		if node == nil {
-			return []mail.Contact{}
-		}
-	}
+	words := strings.Fields(strings.ToLower(query))
 	result := []mail.Contact{}
-	seen := map[string]bool{}
-	if node.best == nil {
-		return result
-	}
-	queue := &contactQueue{}
-	heap.Push(queue, contactCandidate{node: node, best: node.best})
-	for queue.Len() > 0 && len(result) < limit {
-		candidate, ok := heap.Pop(queue).(contactCandidate)
-		if !ok {
-			continue
-		}
-		if n := candidate.node; n != nil {
-			for _, child := range n.children {
-				if child.best != nil {
-					heap.Push(queue, contactCandidate{node: child, best: child.best})
-				}
-			}
-			if !n.sorted {
-				sort.SliceStable(n.values, func(i, j int) bool { return betterContact(n.values[i], n.values[j]) })
-				n.sorted = true
-			}
-			if len(n.values) > 0 {
-				heap.Push(queue, contactCandidate{values: n.values, best: n.values[0]})
-			}
-			continue
-		}
-		value := candidate.values[candidate.offset]
-		candidate.offset++
-		if candidate.offset < len(candidate.values) {
-			candidate.best = candidate.values[candidate.offset]
-			heap.Push(queue, candidate)
-		}
-		email := strings.ToLower(value.value.Email)
-		if seen[email] {
-			continue
-		}
-		seen[email] = true
-		match := true
+contacts:
+	for _, entry := range index.entries {
 		for _, word := range words {
-			found := false
-			for _, term := range value.terms {
-				if strings.HasPrefix(term, word) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				match = false
-				break
+			if !slices.ContainsFunc(entry.terms, func(term string) bool { return strings.HasPrefix(term, word) }) {
+				continue contacts
 			}
 		}
-		if match {
-			result = append(result, value.value)
+		result = append(result, entry.value)
+		if len(result) == limit {
+			break
 		}
 	}
 	return result
@@ -278,9 +150,8 @@ func buildContactIndex(revision uint64, saved []mail.Contact, accounts []mail.Ac
 			entry.value.Count = observed[email]
 		}
 		entry.terms = contactTerms(entry.value.Name, entry.value.Email)
-		for _, term := range entry.terms {
-			index.root.add(term, entry)
-		}
+		index.entries = append(index.entries, entry)
 	}
+	sort.Slice(index.entries, func(i, j int) bool { return betterContact(index.entries[i], index.entries[j]) })
 	return index
 }

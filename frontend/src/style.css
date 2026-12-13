@@ -1669,23 +1669,6 @@ button svg {
   background: #45272a;
   color: #f28b82;
 }
-@media (prefers-color-scheme: dark) {
-  :root[data-theme="system"] {
-    color-scheme: dark;
-    --bg: #1a1a1e;
-    --surface: #232327;
-    --surface-2: #1f1f23;
-    --text: #ededf1;
-    --muted: #8b8b94;
-    --line: #333339;
-    --accent: #a5b4fc;
-    --accent-soft: #2b2c47;
-    --select: #33345a;
-    --hover: #2d2d33;
-    color: var(--text);
-    background: var(--bg);
-  }
-}
 @media (max-width: 1100px) {
   .brand {
     width: 170px;

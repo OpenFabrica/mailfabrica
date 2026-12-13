@@ -162,7 +162,6 @@ type Session struct {
 	busy             map[string]bool
 	journal          []any
 	requests         []UIRequest
-	revision         uint64
 	contactIndex     *contactIndex
 	aiGroupSummary   *GroupSummary
 	aiTranslation    *Translation
@@ -175,7 +174,7 @@ type Session struct {
 
 // defaultPrefs 沿用既有版本的持久化默认值。
 func defaultPrefs() Params {
-	return Params{"closeToTray": false, "markReadOnOpen": true, "remoteImages": true, "syncIntervalMinutes": float64(1), "syncLimit": float64(500), "prefetch": float64(50), "quoteOnReply": true, "saveSent": true, "chineseQuotes": true, "language": "zh-CN", "composeRich": true, "groupBySubject": true, "mailListDensity": "compact", "theme": "system", "collapsed": []any{}, "calendarHiddenAccounts": []any{}, "calendarHiddenCalendars": []any{}, "sidebarWidth": float64(220), "listWidth": float64(350), "aiProvider": "anthropic", "aiBaseUrl": "", "aiModel": ""}
+	return Params{"closeToTray": false, "markReadOnOpen": true, "remoteImages": true, "syncIntervalMinutes": float64(1), "syncLimit": float64(500), "prefetch": float64(50), "quoteOnReply": true, "saveSent": true, "language": "zh-CN", "composeRich": true, "groupBySubject": true, "mailListDensity": "compact", "theme": "system", "collapsed": []any{}, "calendarHiddenAccounts": []any{}, "calendarHiddenCalendars": []any{}, "sidebarWidth": float64(220), "listWidth": float64(350), "aiProvider": "anthropic", "aiBaseUrl": "", "aiModel": ""}
 }
 
 // New 创建独立会话；demo 只使用调用方提供的演示数据目录。
@@ -368,8 +367,7 @@ func (s *Session) account(id string) (mail.Account, error) {
 
 // touch 增加快照版本，供所有界面窗口共同观察。
 func (s *Session) touch() {
-	s.revision++
-	s.status.Revision = s.revision
+	s.status.Revision++
 	s.status.Composes = len(s.composes)
 	s.status.Update = &s.update
 	s.status.Busy = len(s.busy) > 0
@@ -389,7 +387,7 @@ func (s *Session) touch() {
 func (s *Session) errStatus(id string, e error) {
 	if e != nil {
 		s.status.Errors = append(s.status.Errors, [2]string{id, e.Error()})
-		s.status.ErrorRevision = s.revision + 1
+		s.status.ErrorRevision = s.status.Revision + 1
 		if len(s.status.Errors) > 100 {
 			s.status.Errors = s.status.Errors[len(s.status.Errors)-100:]
 		}
@@ -657,7 +655,7 @@ func (s *Session) Snapshot() json.RawMessage {
 	if s.view.Focused != nil {
 		current = s.messageResult(*s.view.Focused)
 	}
-	v := Params{"revision": s.revision, "accounts": s.Store.Accounts, "folders": s.Store.Folders, "view": s.view, "counts": s.counts, "message": current, "composes": composes, "prefs": s.prefs, "status": s.status, "requests": s.requests, "aiReply": s.aiReply, "aiGroupSummary": s.aiGroupSummary, "aiTranslation": s.aiTranslation, "aiJunk": s.aiJunk, "calendar": s.calendar, "invoice": s.invoice, "update": s.update, "demo": s.demo}
+	v := Params{"revision": s.status.Revision, "accounts": s.Store.Accounts, "folders": s.Store.Folders, "view": s.view, "counts": s.counts, "message": current, "composes": composes, "prefs": s.prefs, "status": s.status, "requests": s.requests, "aiReply": s.aiReply, "aiGroupSummary": s.aiGroupSummary, "aiTranslation": s.aiTranslation, "aiJunk": s.aiJunk, "calendar": s.calendar, "invoice": s.invoice, "update": s.update, "demo": s.demo}
 	b, _ := json.Marshal(v)
 	return b
 }

@@ -100,13 +100,20 @@ func TestPreferencesAndInvalidInput(t *testing.T) {
 			t.Errorf("accepted %s %s", tc.id, tc.params)
 		}
 	}
+	if _, ok := s.prefs["chineseQuotes"]; ok {
+		t.Fatal("新配置不应包含失效的引用开关")
+	}
+	// 模拟迁移前写入的偏好，确认保存其它设置时仍能保留。
+	s.mu.Lock()
+	s.prefs["chineseQuotes"] = false
+	s.mu.Unlock()
 	executeTest(t, s, "app.prefs", Params{"remoteImages": false})
 	s2, e := New(s.Store.Root, true)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer s2.Close()
-	if boolean(s2.prefs, "remoteImages", true) {
+	if boolean(s2.prefs, "remoteImages", true) || s2.prefs["chineseQuotes"] != false {
 		t.Fatal("preference not persisted")
 	}
 }

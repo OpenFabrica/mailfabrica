@@ -331,7 +331,7 @@ func (s *Session) messageCommand(id string, p Params) (any, error) {
 	for id := range accounts {
 		accountIDs = append(accountIDs, id)
 	}
-	task := fmt.Sprintf("message.mutate:%d", s.revision)
+	task := fmt.Sprintf("message.mutate:%d", s.status.Revision)
 	err := s.launch(task, func(ctx context.Context) (any, error) {
 		// 同一文件夹的标记或移动合并为一次连接，避免逐封登录触发服务器限流
 		type batch struct {
@@ -476,7 +476,7 @@ func (s *Session) messageCommand(id string, p Params) (any, error) {
 		return nil, err
 	}
 	if id == "message.delete" {
-		return Params{"task": task, "revision": s.revision}, nil
+		return Params{"task": task, "revision": s.status.Revision}, nil
 	}
 	return nil, nil
 }

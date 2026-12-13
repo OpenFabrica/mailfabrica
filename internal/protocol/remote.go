@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/smtp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +19,26 @@ import (
 	"github.com/openfabrica/mailfabrica/internal/mail"
 )
 
-// FolderResult 是后台同步的纯数据结果，由引擎负责持久化。
-type FolderResult struct {
+// SyncOptions 指定快速收件或完整同步，Folders 为已发现的文件夹，Known 为只读索引快照。
+type SyncOptions struct {
+	Limit, Prefetch uint32
+	InboxOnly       bool
+	FolderPaths     []string
+	Folders         []mail.Folder
+	Known           map[string]KnownFolder
+}
+
+// Includes 统一约束已知索引、网络收信和演示收信的目录范围。
+func (o SyncOptions) Includes(f mail.Folder) bool {
+	if o.InboxOnly {
+		return f.Role == "inbox"
+	}
+	return len(o.FolderPaths) == 0 || slices.Contains(o.FolderPaths, f.Path)
+}
+
+// SyncUpdate 的头部批次共享完整 UID 集合，BodyOnly 仅补充原文，不覆盖标记。
+type SyncUpdate struct {
+	BodyOnly bool
 	Folder   mail.Folder
 	Messages []mail.Message
 	UIDs     []uint32
@@ -35,7 +54,8 @@ type KnownFolder struct {
 // Remote 使真实协议和内存演示使用相同的业务入口。
 type Remote interface {
 	Verify(context.Context, mail.Account, string) error
-	Sync(context.Context, mail.Account, string, uint32, uint32, ...map[string]KnownFolder) ([]FolderResult, error)
+	// 逐批发布进展，回调失败立即停止，已发布的文件夹保留。
+	SyncStream(context.Context, mail.Account, string, SyncOptions, func(SyncUpdate) error) ([]mail.Folder, error)
 	Fetch(context.Context, mail.Account, string, mail.Key) ([]byte, error)
 	Change(context.Context, mail.Account, string, mail.Key, string, any) error
 	SetFlags(context.Context, mail.Account, string, string, []uint32, string, bool) error
