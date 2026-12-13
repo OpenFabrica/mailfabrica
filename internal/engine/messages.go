@@ -118,6 +118,17 @@ func groupedRows(messages []mail.Message) []Row {
 // messageCommand 实现阅读、分页、附件和远端变更。
 func (s *Session) messageCommand(id string, p Params) (any, error) {
 	switch id {
+	case "message.search":
+		query, err := required(p, "query")
+		if err != nil {
+			return nil, err
+		}
+		// 临时视图沿用当前范围，避免覆盖桌面搜索词或清空选择。
+		search := Session{Store: s.Store, view: View{Scope: s.view.Scope, Query: query}}
+		if err := search.refresh(); err != nil {
+			return nil, err
+		}
+		return search.messageCommand("message.list", Params{"limit": p["limit"], "offset": p["offset"]})
 	case "message.list":
 		messages := s.view.Messages
 		if str(p, "folder") != "" && str(p, "account") == "" {

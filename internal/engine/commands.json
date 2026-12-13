@@ -558,6 +558,15 @@
     "gate": "has_selection"
   },
   {
+    "id": "message.search",
+    "label": "Search Messages",
+    "menu": [],
+    "shortcut": null,
+    "params": "{query, limit?, offset?}",
+    "query": true,
+    "gate": "always"
+  },
+  {
     "id": "message.list",
     "label": "List Messages",
     "menu": [],

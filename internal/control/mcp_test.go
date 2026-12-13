@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"github.com/openfabrica/mailfabrica/internal/engine"
+	"github.com/openfabrica/mailfabrica/internal/mail"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -82,5 +83,64 @@ func TestHTTPRejectsCrossOrigin(t *testing.T) {
 	handler.ServeHTTP(response, request)
 	if response.Code != 403 {
 		t.Fatalf("status %d", response.Code)
+	}
+}
+
+// TestCacheTools 验证缓存模式只公开五项操作，查询不影响正在运行的桌面会话。
+func TestCacheTools(t *testing.T) {
+	root := t.TempDir()
+	session, err := engine.New(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	const key = "demo-mailfabrica-dev/1/INBOX"
+	live := Backend{Session: session}
+	if _, err = live.Execute("view.search", engine.Params{"query": "周报"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = live.Execute("view.select", engine.Params{"key": "demo-mailfabrica-dev/3/INBOX", "open": false}); err != nil {
+		t.Fatal(err)
+	}
+	before := session.Snapshot()
+	cache := Backend{CacheRoot: root}
+	if len(cache.tools()) != 5 {
+		t.Fatal(cache.tools())
+	}
+	for _, name := range []string{"mail_execute", "mail_send", "mail_commands", "mail_status", "ui_screenshot"} {
+		if _, err := cache.callTool(name, map[string]any{"command": "account.list"}); err == nil {
+			t.Fatal(name)
+		}
+	}
+	for _, id := range []string{"view.select", "view.search", "message.open", "message.markRead", "mail.sync", "compose.send"} {
+		if _, err := cache.Execute(id, engine.Params{}); err == nil || !strings.Contains(err.Error(), "只读") {
+			t.Fatal(id, err)
+		}
+	}
+	for _, b := range []Backend{cache, live} {
+		result, err := b.callTool("mail_search", map[string]any{"query": "产品评审", "limit": 1})
+		if err != nil || !bytes.Contains(result, []byte(key)) || bytes.Contains(result, []byte("周报")) {
+			t.Fatalf("%s %v", result, err)
+		}
+	}
+	result, err := cache.callTool("mail_read", map[string]any{"key": key})
+	if err != nil || !bytes.Contains(result, []byte(`"seen":false`)) || !bytes.Contains(result, []byte("会议地点")) {
+		t.Fatalf("%s %v", result, err)
+	}
+	if !bytes.Equal(before, session.Snapshot()) {
+		t.Fatal("桌面快照发生变化")
+	}
+	k, err := mail.ParseKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = session.Store.RemoveRaw(k); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = cache.callTool("mail_read", map[string]any{"key": key}); err == nil || !strings.Contains(err.Error(), "未缓存") {
+		t.Fatal(err)
+	}
+	if _, err = cache.callTool("mail_list", map[string]any{"limit": -1}); err == nil {
+		t.Fatal("非法分页")
 	}
 }

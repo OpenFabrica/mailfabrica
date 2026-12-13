@@ -12,6 +12,10 @@ make build     # 程序为 dist/mailfabrica-cli
 |---|---|
 | `--data DIR` | 数据目录。默认是桌面程序用的目录（`MAILFABRICA_HOME` > 系统默认）。密码放在系统钥匙串（见引擎文档）。 |
 | `--demo` | 用内存里的演示邮箱（`demo@mailfabrica.dev`），不碰网络和真实数据。可以放心试每条命令，包括 `send`。 |
+| `--cache-only` | 只查询磁盘缓存，可与桌面同时使用。支持 `accounts`、`folders`、`list`、`read`、`search`、`mcp`。与 `--demo`、`--control` 互斥。 |
+| `--control PORT` | 连接已显式开启控制服务的桌面程序。 |
+
+例如 `mailfabrica-cli --cache-only list --unread --json`。缓存模式的 `read` 不下载正文、不标记已读，缺正文时返回非零退出码。搜索范围与限制见 [MCP 只读缓存](mcp.md#只读缓存)。
 
 全局选项可以写在任何位置。`--json` 是各子命令自己的选项，输出机器可读的 JSON。
 

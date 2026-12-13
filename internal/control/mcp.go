@@ -15,8 +15,9 @@ import (
 
 // Backend 使 MCP 可选择无窗口会话或现有桌面控制通道。
 type Backend struct {
-	Session *engine.Session
-	Port    int
+	Session   *engine.Session
+	Port      int
+	CacheRoot string
 }
 
 // Call 使用同一稳定 JSON 行协议，并在无窗口入口等待后台任务。
@@ -85,6 +86,13 @@ func (b Backend) Call(method string, p any) (json.RawMessage, error) {
 
 // Execute 封装 engine.execute 参数。
 func (b Backend) Execute(id string, p any) (json.RawMessage, error) {
+	if b.CacheRoot != "" {
+		raw, err := json.Marshal(p)
+		if err != nil {
+			return nil, err
+		}
+		return engine.QueryCache(b.CacheRoot, id, raw)
+	}
 	if b.Port == 0 {
 		return b.Call("engine.execute", map[string]any{"command": id, "params": p})
 	}
@@ -135,6 +143,15 @@ func toolSchema(name, description string, properties map[string]any, required []
 func (b Backend) tools() []map[string]any {
 	stringProp := map[string]any{"type": "string"}
 	props := map[string]any{"account": stringProp, "folder": stringProp, "key": stringProp, "query": stringProp, "subject": stringProp, "body": stringProp, "to": map[string]any{"type": []string{"string", "array"}, "items": stringProp}, "cc": map[string]any{"type": []string{"string", "array"}, "items": stringProp}, "bcc": stringProp, "limit": map[string]any{"type": "integer"}, "unreadOnly": map[string]any{"type": "boolean"}, "group": map[string]any{"type": "boolean"}, "attachments": map[string]any{"type": "array", "items": stringProp}}
+	if b.CacheRoot != "" {
+		return []map[string]any{
+			toolSchema("mail_accounts", "列出缓存账户。", map[string]any{}, []string{}),
+			toolSchema("mail_folders", "列出缓存文件夹。", map[string]any{"account": stringProp}, []string{}),
+			toolSchema("mail_list", "列出缓存邮件。", map[string]any{"account": stringProp, "folder": stringProp, "limit": props["limit"], "unreadOnly": props["unreadOnly"], "group": props["group"]}, []string{}),
+			toolSchema("mail_read", "只读已缓存正文。", map[string]any{"key": stringProp}, []string{"key"}),
+			toolSchema("mail_search", "搜索所有收件箱缓存。", map[string]any{"query": stringProp, "limit": props["limit"]}, []string{"query"}),
+		}
+	}
 	out := []map[string]any{toolSchema("mail_execute", "执行任意 MailFabrica 命令；使用 mail_commands 查看完整参数。", map[string]any{"command": stringProp, "params": map[string]any{"type": "object"}}, []string{"command"}), toolSchema("mail_commands", "查询命令目录及可用性。", map[string]any{"search": stringProp}, []string{})}
 	for name, description := range map[string]string{"mail_accounts": "列出账户，不包含凭据。", "mail_folders": "列出文件夹。", "mail_list": "列出邮件。", "mail_read": "下载并阅读邮件正文。", "mail_search": "搜索本地邮件。", "mail_send": "发送邮件，收件人和正文必须由调用方提供。", "mail_status": "查询后台状态。"} {
 		out = append(out, toolSchema(name, description, props, []string{}))
@@ -147,6 +164,16 @@ func (b Backend) tools() []map[string]any {
 
 // callTool 将友好工具参数归一化后转发已有命令。
 func (b Backend) callTool(name string, p map[string]any) (json.RawMessage, error) {
+	if p == nil {
+		p = map[string]any{}
+	}
+	if b.CacheRoot != "" {
+		switch name {
+		case "mail_accounts", "mail_folders", "mail_list", "mail_read", "mail_search":
+		default:
+			return nil, fmt.Errorf("只读缓存不支持此工具")
+		}
+	}
 	switch name {
 	case "mail_execute":
 		id, ok := p["command"].(string)
@@ -173,16 +200,15 @@ func (b Backend) callTool(name string, p map[string]any) (json.RawMessage, error
 	case "mail_status":
 		return b.Execute("app.status", p)
 	case "mail_read":
-		if _, e := b.Execute("view.select", p); e != nil {
-			return nil, e
+		if b.CacheRoot == "" {
+			if _, e := b.Execute("view.select", p); e != nil {
+				return nil, e
+			}
 		}
 		raw, e := b.Execute("message.get", p)
 		return normalizeKeys(raw), e
 	case "mail_search":
-		if _, e := b.Execute("view.search", p); e != nil {
-			return nil, e
-		}
-		raw, e := b.Execute("message.list", p)
+		raw, e := b.Execute("message.search", p)
 		return normalizeKeys(raw), e
 	case "mail_send":
 		for _, key := range []string{"to", "cc", "bcc"} {

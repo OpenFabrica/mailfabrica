@@ -26,7 +26,7 @@ type options struct {
 // parse 将全局选项和子命令选项归一化，未知选项明确报错。
 func parse(args []string) (options, error) {
 	o := options{values: map[string][]string{}, flags: map[string]bool{}}
-	bools := map[string]bool{"json": true, "unread": true, "flat": true, "password-stdin": true, "no-verify": true}
+	bools := map[string]bool{"cache-only": true, "json": true, "unread": true, "flat": true, "password-stdin": true, "no-verify": true}
 	values := map[string]bool{"account": true, "folder": true, "limit": true, "offset": true, "search": true, "to": true, "cc": true, "bcc": true, "subject": true, "body": true, "body-file": true, "attach": true, "password": true, "name": true, "login": true, "imap": true, "smtp": true}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -82,7 +82,7 @@ func run(args []string) error {
 		return e
 	}
 	if len(o.args) == 0 {
-		fmt.Println("mailfabrica-cli [--demo] [--data DIR] accounts|account|sync|folders|list|read|search|send|commands|exec|mcp|version")
+		fmt.Println("mailfabrica-cli [--demo | --control PORT | --cache-only] [--data DIR] accounts|account|sync|folders|list|read|search|send|commands|exec|mcp|version")
 		return nil
 	}
 	if o.args[0] == "version" {
@@ -90,7 +90,20 @@ func run(args []string) error {
 		return nil
 	}
 	backend := control.Backend{Port: o.port}
-	if o.port == 0 {
+	if o.flags["cache-only"] {
+		if o.demo || o.port != 0 {
+			return fmt.Errorf("--cache-only 不能与 --demo 或 --control 同用")
+		}
+		switch o.args[0] {
+		case "accounts", "folders", "list", "read", "search", "mcp":
+		default:
+			return fmt.Errorf("只读缓存不支持此子命令")
+		}
+		backend.CacheRoot, e = engine.DataRoot(o.data)
+		if e != nil {
+			return e
+		}
+	} else if o.port == 0 {
 		root, e := engine.DataRoot(o.data)
 		if e != nil {
 			return e
@@ -161,14 +174,19 @@ func run(args []string) error {
 			return fmt.Errorf("read 需要邮件键")
 		}
 		p["key"] = o.args[1]
-		if _, e = backend.Execute("view.select", p); e == nil {
+		if backend.CacheRoot != "" {
+			result, e = backend.Execute("message.get", p)
+		} else if _, e = backend.Execute("view.select", p); e == nil {
 			result, e = backend.Execute("message.get", p)
 		}
 	case "search":
 		if len(o.args) < 2 {
 			return fmt.Errorf("search 需要搜索词")
 		}
-		if _, e = backend.Execute("view.search", map[string]any{"query": o.args[1]}); e == nil {
+		if backend.CacheRoot != "" {
+			p["query"] = o.args[1]
+			result, e = backend.Execute("message.search", p)
+		} else if _, e = backend.Execute("view.search", map[string]any{"query": o.args[1]}); e == nil {
 			result, e = backend.Execute("message.list", p)
 		}
 	case "exec":

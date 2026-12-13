@@ -4,15 +4,32 @@
 stdin/stdout 上按行分隔的 JSON-RPC 2.0，当前 Go 服务器返回协议版本 `2024-11-05`。
 日志写 stderr。
 
-两种后端：
+可选择以下后端。
 
 | 模式 | 命令 | 驱动什么 |
 |---|---|---|
 | 无界面（默认） | `mailfabrica-cli mcp [--data DIR] [--demo]` | 进程内的引擎会话，没有窗口。收信、发信、下载正文会等到完成再返回。 |
+| 只读缓存 | `mailfabrica-cli mcp --cache-only [--data DIR]` | 只查询已有缓存，桌面可照常运行。 |
 | 远程 | `mailfabrica-cli mcp --control 7981` | 用 `mailfabrica --control 7981` 启动的桌面程序（回环 TCP JSON 行，见 [control-protocol.md](control-protocol.md)）。 |
 
 `--demo` 用内存里的演示邮箱，不碰网络也不碰真实数据，适合先试一遍。无界面模式和桌面程序同时用同一个数据目录可能冲突，
-想同时操作请用远程模式。
+并发查信请用只读缓存，需要控制桌面时才用远程模式。
+
+## 只读缓存
+
+`--cache-only` 和 `--demo`、`--control` 互斥。只公开并允许 `mail_accounts`、`mail_folders`、`mail_list`、`mail_search`、`mail_read`。列表可指定账户和文件夹。搜索覆盖所有账户的收件箱，匹配主题、发件人和预览。读取正文需要索引记录和对应的本地 EML，缺正文返回 `isError: true`，不触发下载或标记已读。
+
+```mermaid
+flowchart LR
+  A[CLI 或 MCP] --> B[QueryCache 校验查询]
+  B --> C[LoadMail 读取账户与文件夹]
+  C --> D[按需加载索引或 EML]
+  D --> E[返回结果或缓存错误]
+```
+
+每次调用重新读取已落盘的数据，跳过 `engine.New`、凭据和自动同步，不创建目录、不改变桌面选择或搜索词。文件逐个原子替换，跨文件没有事务快照。同步或移动期间可能暂时查不到邮件，可稍后重试。自定义数据目录应通过 `--data` 或 `MAILFABRICA_HOME` 与桌面对齐。
+
+以下工具表描述普通和远程模式。远程 `mail_search` 依赖桌面支持 `message.search`，旧版返回未知命令，不回退到会修改视图的 `view.search`。
 
 ## Claude Code / Claude Desktop 配置
 
@@ -49,7 +66,7 @@ JSON 配置（`.mcp.json`、Claude Desktop、其他客户端）：
 | `mail_folders` | `account` | 文件夹、角色、未读数、总数 |
 | `mail_list` | `account?`, `folder?`, `limit?`, `unreadOnly?`, `group?` | 邮件列表，新的在前；给 `account` 不给 `folder` 时是收件箱；都不给是当前视图。`group: true` 时按主题归类，结果在 `rows` 里（每行有封数、未读数、发件人、全部 `keys` 和最新一封 `message`），`limit` 按行算 |
 | `mail_read` | `key` | 邮件头 + 正文文本 + 附件列表；本地没有正文时先下载 |
-| `mail_search` | `query`, `limit?` | 在当前范围搜索（文件夹范围会搜该账户全部文件夹）；搜完会清掉搜索词 |
+| `mail_search` | `query`, `limit?` | 在当前范围搜索（文件夹范围会搜该账户全部文件夹）；保留原搜索词和选中项 |
 | `mail_send` | `to`, `subject`, `body`, `cc?`, `account?` | 写信并发送（`compose.new` → `compose.set` → `compose.send`）；失败时返回服务器的错误 |
 | `mail_status` | — | 同步状态：是否忙碌、进度文字、上次同步时间、各账户错误 |
 | `ui_screenshot` | `path?` | 窗口截图（仅远程模式） |

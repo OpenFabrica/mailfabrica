@@ -35,11 +35,23 @@ func Open(root string) (*Store, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, err
 	}
+	st, err := LoadMail(root)
+	if err != nil {
+		return nil, err
+	}
+	if err = ReadJSON(filepath.Join(root, "contacts.json"), &st.Contacts); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// LoadMail 只加载已有账户和文件夹，不创建目录或读取联系人。
+func LoadMail(root string) (*Store, error) {
+	if _, err := os.Stat(root); err != nil {
+		return nil, err
+	}
 	s := &Store{Root: root, Accounts: []mail.Account{}, Contacts: []mail.Contact{}, Folders: map[string][]mail.Folder{}, Indexes: map[string]*Index{}}
 	if e := ReadJSON(filepath.Join(root, "accounts.json"), &s.Accounts); e != nil {
-		return nil, e
-	}
-	if e := ReadJSON(filepath.Join(root, "contacts.json"), &s.Contacts); e != nil {
 		return nil, e
 	}
 	for ai, a := range s.Accounts {
