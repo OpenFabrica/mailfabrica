@@ -47,7 +47,14 @@ func (s *Session) aiRequest() (assist.Config, string, error) {
 	return c, key, err
 }
 
-// aiText 是翻译和主题汇总共用的对外结果。
+// quickReply 固定一次请求的目标和序号，清除时解除与会话的关联。
+type quickReply struct {
+	Key string `json:"key"`
+	Seq uint64 `json:"seq"`
+	aiText
+}
+
+// aiText 是翻译、主题汇总和快速回复共用的对外结果。
 type aiText struct {
 	Busy  bool    `json:"busy"`
 	Text  *string `json:"text"`
@@ -148,7 +155,7 @@ func (s *Session) aiCommand(id string, p Params) (any, error) {
 	case "ai.status":
 		composes := []Params{}
 		for _, c := range s.composes {
-			composes = append(composes, Params{"id": c.ID, "busy": c.AIBusy, "suggestion": c.AISuggestion, "error": c.AIError})
+			composes = append(composes, Params{"id": c.ID, "busy": s.busy[c.aiTask()], "suggestion": c.AISuggestion, "error": c.AIError})
 		}
 		config, e := s.aiConfig()
 		if e != nil {
@@ -190,85 +197,72 @@ func (s *Session) aiCommand(id string, p Params) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	prompt := ""
-	jobID := "ai:reply"
-	var composeID uint64
-	var messageKey string
-	var originalBody string
-	if id == "ai.compose" {
-		c, e := s.composeByID(p)
-		if e != nil {
-			return nil, e
-		}
-		if c.AIBusy {
+	if id == "ai.quickReply" {
+		if s.busy["ai:reply"] {
 			return nil, fmt.Errorf("AI 正在生成")
 		}
-		action := str(p, "action")
-		if action == "" {
-			action = "write"
-		}
-		switch action {
-		case "write", "polish", "formal", "friendly", "shorter", "longer", "translate":
-		default:
-			return nil, fmt.Errorf("未知 AI 操作")
-		}
-		composeID = c.ID
-		originalBody = c.Body
-		prompt = fmt.Sprintf("操作: %s\n要求: %s\n收件人: %s\n主题: %s\n用户正文:\n%s", action, str(p, "instruction"), c.To, c.Subject, c.Body[:ownBodyEnd(c.Body)])
-		if c.Source != nil {
-			if b, e := s.loadBody(*c.Source); e == nil {
-				prompt += "\n原邮件上下文:\n" + b.Text
-			}
-		}
-		jobID = fmt.Sprintf("ai:compose:%d", c.ID)
-		c.AIBusy = true
-		c.AIError = nil
-	} else {
-		k, e := s.focusedKey(p)
-		if e != nil {
-			return nil, e
-		}
-		b, e := s.loadBody(k)
-		if e != nil {
-			return nil, e
-		}
-		messageKey = k.String()
-		prompt = "为以下邮件写一条简短回复。\n要求: " + str(p, "instruction") + "\n原邮件:\n" + b.Text
-		s.aiReply = Params{"key": messageKey, "seq": s.status.Revision + 1, "busy": true, "text": nil, "error": nil}
-	}
-	return nil, s.launch(jobID, func(ctx context.Context) (any, error) {
-		text, err := assist.Complete(ctx, config, key, prompt)
+		k, err := s.focusedKey(p)
 		if err != nil {
-			s.mu.Lock()
-			if c, ok := s.composes[composeID]; ok {
-				c.AIBusy = false
-				msg := err.Error()
-				c.AIError = &msg
-			}
-			if composeID == 0 {
-				s.aiReply = Params{"key": messageKey, "seq": s.status.Revision + 1, "busy": false, "error": err.Error()}
-			}
-			s.mu.Unlock()
+			return nil, err
 		}
-		return text, err
-	}, func(v any) error {
-		text, ok := v.(string)
-		if !ok {
-			return fmt.Errorf("AI 结果无效")
+		b, err := s.loadBody(k)
+		if err != nil {
+			return nil, err
 		}
-		if composeID != 0 {
-			if c, ok := s.composes[composeID]; ok {
-				c.AIBusy = false
-				if c.Body != originalBody {
-					msg := "正文在生成期间已修改，请重新生成"
-					c.AIError = &msg
-				} else {
-					c.AISuggestion = &text
-				}
-			}
+		prompt := "为以下邮件写一条简短回复。\n要求: " + str(p, "instruction") + "\n原邮件:\n" + b.Text
+		reply := &quickReply{Key: k.String(), Seq: s.status.Revision + 1}
+		s.aiReply = reply
+		return nil, s.launchText("ai:reply", &reply.aiText, func(ctx context.Context) (string, error) {
+			return assist.Complete(ctx, config, key, prompt)
+		})
+	}
+	c, e := s.composeByID(p)
+	if e != nil {
+		return nil, e
+	}
+	if s.busy[c.aiTask()] {
+		return nil, fmt.Errorf("AI 正在生成")
+	}
+	action := str(p, "action")
+	if action == "" {
+		action = "write"
+	}
+	switch action {
+	case "write", "polish", "formal", "friendly", "shorter", "longer", "translate":
+	default:
+		return nil, fmt.Errorf("未知 AI 操作")
+	}
+	composeID := c.ID
+	originalBody := c.Body
+	prompt := fmt.Sprintf("操作: %s\n要求: %s\n收件人: %s\n主题: %s\n用户正文:\n%s", action, str(p, "instruction"), c.To, c.Subject, c.Body[:ownBodyEnd(c.Body)])
+	if c.Source != nil {
+		if b, e := s.loadBody(*c.Source); e == nil {
+			prompt += "\n原邮件上下文:\n" + b.Text
+		}
+	}
+	c.AIError = nil
+	var text string
+	var failure error
+	return nil, s.launch(c.aiTask(), func(ctx context.Context) (any, error) {
+		text, failure = assist.Complete(ctx, config, key, prompt)
+		return nil, nil
+	}, func(any) error {
+		current := s.composes[composeID]
+		if current == nil {
+			return failure
+		}
+		if failure != nil {
+			msg := failure.Error()
+			current.AIError = &msg
+		} else if current.Body != originalBody {
+			msg := "正文在生成期间已修改，请重新生成"
+			current.AIError = &msg
 		} else {
-			s.aiReply = Params{"key": messageKey, "seq": s.status.Revision + 1, "busy": false, "text": text, "error": nil}
+			current.AISuggestion = &text
 		}
-		return nil
+		return failure
 	})
 }
+
+// aiTask 用写信窗口的标识隔离生成任务。
+func (c *Compose) aiTask() string { return fmt.Sprintf("ai:compose:%d", c.ID) }

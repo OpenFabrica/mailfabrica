@@ -33,7 +33,6 @@ export function MailList({
   const [bulkTask, setBulkTask] = useState<{
     accounts: string[];
     awaiting: boolean;
-    action: string;
   } | null>(null);
   useEffect(() => {
     setSelecting(false);
@@ -56,7 +55,7 @@ export function MailList({
   const deletionRows = useDeletionRows(
     state,
     ui.messageDeletions,
-    ui.messageDeleteFeedback,
+    ui.deleteFeedback,
   );
   if (!state) return null;
   const selected = new Set(
@@ -75,25 +74,12 @@ export function MailList({
     setSelecting(false);
     void run("view.select", { keys: [], open: false });
   };
-  const bulkAction = async (command: string, keys: string[]) => {
-    if (command === "message.delete") {
-      setDeleteKeys(null);
-      void run(command, { keys });
-      return;
-    }
-    const targets = new Set(keys);
-    const accounts = [
-      ...new Set(
-        state.view.messages
-          .filter((m) => targets.has(keyString(m.key)))
-          .map((m) => m.key.account),
-      ),
-    ];
-    setBulkTask({ accounts, awaiting: true, action: command });
-    setDeleteKeys(null);
-    const result = await run(command, { keys, read: true });
+  const markRead = async (keys: string[]) => {
+    const accounts = [...new Set(keys.map((key) => key.split("/")[0]))];
+    setBulkTask({ accounts, awaiting: true });
+    const result = await run("message.markRead", { keys, read: true });
     if (result === undefined) setBulkTask(null);
-    else setBulkTask({ accounts, awaiting: false, action: command });
+    else setBulkTask({ accounts, awaiting: false });
   };
   const en = state.prefs.language === "en";
   const titles: Record<string, string> = en
@@ -255,7 +241,7 @@ export function MailList({
             aria-label={t("标为已读")}
             data-testid="list.markRead"
             disabled={!!bulkTask || selected.size === 0}
-            onClick={() => void bulkAction("message.markRead", [...selected])}
+            onClick={() => void markRead([...selected])}
           >
             <CheckCheck size={14} />
             {t("已读")}
@@ -326,11 +312,7 @@ export function MailList({
             `共 ${deletionRows.visibleCount} 封邮件`
           )
         ) : bulkTask ? (
-          bulkTask.action === "message.delete" ? (
-            t("正在删除…")
-          ) : (
-            t("正在标为已读…")
-          )
+          t("正在标为已读…")
         ) : deleting ? (
           t("正在删除…")
         ) : state.status.busy ? (
@@ -371,7 +353,10 @@ export function MailList({
                 <button
                   className="primary"
                   data-testid="list.confirmDelete"
-                  onClick={() => void bulkAction("message.delete", deleteKeys)}
+                  onClick={() => {
+                    setDeleteKeys(null);
+                    void run("message.delete", { keys: deleteKeys });
+                  }}
                 >
                   {t("删除")}
                 </button>

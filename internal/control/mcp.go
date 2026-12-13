@@ -95,30 +95,38 @@ func (b Backend) Execute(id string, p any) (json.RawMessage, error) {
 		}
 		return engine.QueryCache(b.CacheRoot, id, raw)
 	}
-	if b.Port == 0 {
-		return b.Call("engine.execute", map[string]any{"command": id, "params": p})
+	request := map[string]any{"command": id, "params": p}
+	// 只有会启动后台工作的命令才需要查询状态。空任务名表示还要等待后续账户核对。
+	task, wait := map[string]string{
+		"account.add": "", "mail.sync": "", "message.open": "", "message.markRead": "", "message.toggleRead": "", "message.flag": "", "message.move": "", "message.delete": "", "message.junk": "", "message.notJunk": "",
+		"folder.create": "", "folder.markAllRead": "", "folder.deleteMessages": "", "folder.junk": "", "account.markAllRead": "",
+		"ai.scanJunk": "ai:junk", "ai.cleanJunk": "", "compose.send": "", "compose.saveDraft": "", "ai.compose": "", "ai.quickReply": "ai:reply", "ai.translate": "ai:translate", "ai.summarizeGroup": "ai:group",
+		"invoice.export": "invoice", "calendar.load": "calendar", "update.check": "update", "update.download": "update", "update.open": "update",
+	}[id]
+	if b.Port == 0 || !wait {
+		return b.Call("engine.execute", request)
 	}
-	var before struct {
-		Revision uint64 `json:"revision"`
+	var before engine.Status
+	raw, err := b.Call("app.status", map[string]any{})
+	if err != nil {
+		return nil, err
 	}
-	raw, _ := b.Call("app.status", map[string]any{})
-	_ = json.Unmarshal(raw, &before)
-	result, e := b.Call("engine.execute", map[string]any{"command": id, "params": p})
-	if e != nil {
-		return nil, e
+	if err = json.Unmarshal(raw, &before); err != nil {
+		return nil, err
 	}
-	wait := map[string]bool{"account.add": true, "mail.sync": true, "message.open": true, "message.markRead": true, "message.toggleRead": true, "message.flag": true, "message.move": true, "message.delete": true, "message.junk": true, "message.notJunk": true, "folder.create": true, "folder.markAllRead": true, "folder.deleteMessages": true, "folder.junk": true, "account.markAllRead": true, "ai.scanJunk": true, "ai.cleanJunk": true, "compose.send": true, "compose.saveDraft": true, "ai.compose": true, "ai.quickReply": true, "ai.translate": true, "invoice.export": true, "calendar.load": true, "update.check": true, "update.download": true, "update.open": true}
-	if !wait[id] {
-		return result, nil
+	result, err := b.Call("engine.execute", request)
+	if err != nil {
+		return nil, err
 	}
-	// 新桌面返回收信涉及的账户任务；旧桌面缺少该字段时沿用全局等待。
-	var syncResult struct {
+	var scope struct {
 		Tasks []string `json:"tasks"`
 	}
 	if id == "mail.sync" {
-		if err := json.Unmarshal(result, &syncResult); err != nil {
+		if err := json.Unmarshal(result, &scope); err != nil {
 			return nil, err
 		}
+	} else if task != "" {
+		scope.Tasks = []string{task}
 	}
 	deadline := time.Now().Add(150 * time.Second)
 	for time.Now().Before(deadline) {
@@ -126,26 +134,16 @@ func (b Backend) Execute(id string, p any) (json.RawMessage, error) {
 		if err != nil {
 			return nil, err
 		}
-		var state struct {
-			BusyTasks     []string    `json:"busyTasks"`
-			Busy          bool        `json:"busy"`
-			ErrorRevision uint64      `json:"errorRevision"`
-			Errors        [][2]string `json:"errors"`
-		}
+		var state engine.Status
 		if err = json.Unmarshal(statusRaw, &state); err != nil {
 			return nil, err
 		}
-		if tasks := syncResult.Tasks; tasks != nil {
-			state.Busy = slices.ContainsFunc(state.BusyTasks, func(task string) bool { return slices.Contains(tasks, task) })
-			if !state.Busy {
-				for _, failure := range state.Errors {
-					if slices.Contains(tasks, failure[0]) {
-						return nil, fmt.Errorf("%s", failure[1])
-					}
-				}
-				return result, nil
-			}
-		} else if !state.Busy {
+		// 老版本缺少任务列表时保留全局等待，避免任务尚未结束就返回。
+		if tasks := scope.Tasks; tasks != nil && state.BusyTasks != nil {
+			state.Busy = slices.ContainsFunc(state.BusyTasks, func(t string) bool { return slices.Contains(tasks, t) })
+			state.Errors = slices.DeleteFunc(state.Errors, func(f [2]string) bool { return !slices.Contains(tasks, f[0]) })
+		}
+		if !state.Busy {
 			if state.ErrorRevision > before.Revision && len(state.Errors) > 0 {
 				return nil, fmt.Errorf("%s", state.Errors[len(state.Errors)-1][1])
 			}

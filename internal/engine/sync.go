@@ -101,11 +101,11 @@ func (s *Session) startSyncFolders(account string, inboxOnly bool, paths []strin
 // openBody 优先读缓存，仅缺少原文时后台下载。
 func (s *Session) openBody(k mail.Key) error {
 	key := k.String()
-	result := s.messageResult(key)
-	if result["state"] == "ready" {
+	task := "body:" + key
+	if s.busy[task] {
 		return nil
 	}
-	if s.loading[key] {
+	if _, err := s.loadBody(k); err == nil {
 		return nil
 	}
 	a, e := s.account(k.Account)
@@ -116,19 +116,17 @@ func (s *Session) openBody(k mail.Key) error {
 	if e != nil {
 		return e
 	}
-	s.loading[key] = true
+
 	delete(s.bodyErrors, key)
-	return s.launch("body:"+key, func(ctx context.Context) (any, error) {
+	return s.launch(task, func(ctx context.Context) (any, error) {
 		raw, err := s.remote.Fetch(ctx, a, password, k)
 		if err != nil {
 			s.mu.Lock()
-			delete(s.loading, key)
 			s.bodyErrors[key] = err.Error()
 			s.mu.Unlock()
 		}
 		return raw, err
 	}, func(v any) error {
-		delete(s.loading, key)
 		raw, ok := v.([]byte)
 		if !ok {
 			return fmt.Errorf("原文结果无效")
@@ -139,6 +137,7 @@ func (s *Session) openBody(k mail.Key) error {
 			return e
 		}
 		if e = s.Store.SaveRaw(k, raw); e != nil {
+			s.bodyErrors[key] = e.Error()
 			return e
 		}
 		s.bodies[key] = b

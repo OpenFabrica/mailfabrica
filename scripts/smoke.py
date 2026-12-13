@@ -116,6 +116,11 @@ def main():
                     sync = subprocess.run([str(cli), '--control', control_port, 'exec', 'mail.sync',
                                            '{"account":"demo-mailfabrica-dev"}'], check=True, timeout=5, capture_output=True)
                     assert json.loads(sync.stdout)['tasks'] == ['demo-mailfabrica-dev']
+                    # 日历查询和翻译互不依赖。演示模式不读取系统日历。
+                    calendar = subprocess.run([str(cli), '--control', control_port, 'exec', 'calendar.load',
+                                               '{"since":"2026-10-01","until":"2026-10-31"}'],
+                                              check=True, timeout=5, capture_output=True)
+                    assert json.loads(calendar.stdout)['supported'] is False
                 finally:
                     LocalAI.release.set()
                     worker.join()

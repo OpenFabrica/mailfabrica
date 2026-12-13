@@ -269,3 +269,21 @@ func TestGlobalCounts(t *testing.T) {
 		t.Fatalf("counts after read and flag %+v", c)
 	}
 }
+
+// BenchmarkLoadBodyInline 验证非阅读命令取正文时不必把内联图片编码成预览。
+func BenchmarkLoadBodyInline(b *testing.B) {
+	s, err := NewManual(b.TempDir(), true)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	k := mail.Key{Account: "demo-mailfabrica-dev", Folder: "INBOX", UID: 1}
+	cid, html := "logo", "<img src='cid:logo'>"
+	s.bodies[k.String()] = mail.Body{HTML: &html, Attachments: []mail.Attachment{{ContentID: &cid, MIME: "image/png", Data: make([]byte, 1<<20)}}}
+	for b.Loop() {
+		body, err := s.loadBody(k)
+		if err != nil || body.HTML == nil || *body.HTML != html {
+			b.Fatal("原始正文被改写", err)
+		}
+	}
+}

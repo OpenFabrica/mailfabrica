@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/openfabrica/mailfabrica/internal/mail"
 	"github.com/openfabrica/mailfabrica/internal/protocol"
@@ -21,7 +22,16 @@ func TestFolderMessagesScope(t *testing.T) {
 			executeTest(t, s, "message.move", Params{"keys": []any{account + "/1/INBOX"}, "folder": "Archive"})
 			executeTest(t, s, "view.scope", Params{"account": account, "folder": "Archive"})
 			executeTest(t, s, "view.search", Params{"query": "不存在的搜索"})
-			executeTest(t, s, tc.command, Params{"account": account, "folder": "INBOX"})
+			result := executeTest(t, s, tc.command, Params{"account": account, "folder": "INBOX"})
+			if tc.command == "folder.deleteMessages" {
+				var receipt struct {
+					Task     string
+					Revision uint64
+				}
+				if err := json.Unmarshal(result, &receipt); err != nil || receipt.Task != "folder.mutate:"+account || receipt.Revision == 0 {
+					t.Fatalf("删除回执无效: %s", result)
+				}
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			inbox, err := s.Store.Index(account, "INBOX")

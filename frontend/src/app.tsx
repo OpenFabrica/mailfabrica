@@ -425,16 +425,7 @@ export function App() {
                               (f) => f.path === path && f.role === "inbox",
                             ))
                         );
-                      }) &&
-                      !ui.changingFolders.some(
-                        (item) =>
-                          K === "unread" ||
-                          (K === "allInboxes" &&
-                            state.folders[item.account]?.some(
-                              (f) =>
-                                f.path === item.folder && f.role === "inbox",
-                            )),
-                      ) && <small>{count}</small>}
+                      }) && <small>{count}</small>}
                   </button>
                 );
               })}
@@ -503,11 +494,9 @@ export function App() {
                           {folderIcon(f.role)}
                           <span>{folderName(f.path, f.role, en)}</span>
                           {f.unread > 0 &&
-                            !ui.deletingFolders.has(`${a.id}\0${f.path}`) &&
-                            !ui.changingFolders.some(
-                              (item) =>
-                                item.account === a.id && item.folder === f.path,
-                            ) && <small>{f.unread}</small>}
+                            !ui.deletingFolders.has(`${a.id}\0${f.path}`) && (
+                              <small>{f.unread}</small>
+                            )}
                         </button>
                         <IconButton
                           className="folder-more"

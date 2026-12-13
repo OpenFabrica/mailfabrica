@@ -154,3 +154,28 @@ func TestTranslationNavigationAndBusy(t *testing.T) {
 		t.Errorf("completed translation %+v", s.aiTranslation)
 	}
 }
+
+// TestClearPendingReply 确保清除快速回复后，迟到的请求不会重新填入编辑框。
+func TestClearPendingReply(t *testing.T) {
+	s := testSession(t)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-release
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"已清除的建议"}}]}`)
+	}))
+	defer server.Close()
+	executeTest(t, s, "ai.config", Params{"provider": "openai", "baseUrl": server.URL, "model": "local"})
+	_, startErr := s.Execute("ai.quickReply", marshalParams(Params{"key": "demo-mailfabrica-dev/1/INBOX"}))
+	_, clearErr := s.Execute("ai.clearReply", json.RawMessage("{}"))
+	close(release)
+	if startErr != nil || clearErr != nil {
+		t.Fatalf("开始或清除失败: %v %v", startErr, clearErr)
+	}
+	if err := s.Wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var view struct{ Reply json.RawMessage }
+	if err := json.Unmarshal(executeTest(t, s, "ai.status", Params{}), &view); err != nil || string(view.Reply) != "null" {
+		t.Fatalf("清除后回复重新出现: %s %v", view.Reply, err)
+	}
+}

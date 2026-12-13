@@ -40,7 +40,7 @@ func (s *Session) dispatch(id string, p Params) (any, error) {
 	}
 	switch id {
 	case "app.status":
-		return s.status, nil
+		return s.statusView(), nil
 	case "app.prefs":
 		if len(p) == 0 {
 			return s.prefs, nil

@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,18 +79,23 @@ type View struct {
 	Group    *string        `json:"group"`
 }
 
-// Status 记录后台工作和可见失败，避免静默丢失任务错误。
+// sessionProgress 只保存无法从正在运行的任务推导的状态。
+type sessionProgress struct {
+	ErrorRevision uint64      `json:"errorRevision"`
+	Text          string      `json:"text"`
+	Errors        [][2]string `json:"errors"`
+	LastSync      int64       `json:"lastSync"`
+	Revision      uint64      `json:"revision"`
+}
+
+// Status 是 app.status 和桌面快照共用的只读状态。
 type Status struct {
-	Composes      int          `json:"composes"`
-	Update        *UpdateState `json:"update"`
-	ErrorRevision uint64       `json:"errorRevision"`
-	Busy          bool         `json:"busy"`
-	Text          string       `json:"text"`
-	Errors        [][2]string  `json:"errors"`
-	LastSync      int64        `json:"lastSync"`
-	Revision      uint64       `json:"revision"`
-	BusyAccounts  []string     `json:"busyAccounts"`
-	BusyTasks     []string     `json:"busyTasks"`
+	sessionProgress
+	Composes     int          `json:"composes"`
+	Update       *UpdateState `json:"update"`
+	Busy         bool         `json:"busy"`
+	BusyAccounts []string     `json:"busyAccounts"`
+	BusyTasks    []string     `json:"busyTasks"`
 }
 
 // Quote 将原文与用户编辑内容分离。
@@ -152,13 +159,12 @@ type Session struct {
 	prefs            Params
 	view             View
 	counts           Counts
-	status           Status
+	status           sessionProgress
 	commands         []Command
 	composes         map[uint64]*Compose
 	nextID           uint64
 	bodies           map[string]mail.Body
 	bodyErrors       map[string]string
-	loading          map[string]bool
 	busy             map[string]bool
 	journal          []any
 	requests         []UIRequest
@@ -166,7 +172,7 @@ type Session struct {
 	aiGroupSummary   *GroupSummary
 	aiTranslation    *Translation
 	aiJunk           *JunkScan
-	aiReply          any
+	aiReply          *quickReply
 	calendar         CalendarState
 	invoice          InvoiceState
 	update           UpdateState
@@ -195,7 +201,7 @@ func NewManual(root string, demo bool) (*Session, error) {
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Session{ctx: ctx, cancel: cancel, Store: st, secrets: platform.NewSecrets(root, demo), remote: protocol.Network{}, demo: demo, accountLocks: map[string]*sync.Mutex{}, accountBusy: map[string]int{}, prefs: defaultPrefs(), view: View{Scope: Scope{Kind: "allInboxes"}, Messages: []mail.Message{}, Rows: []Row{}, Selected: []string{}}, status: Status{Text: "就绪", Errors: [][2]string{}, BusyAccounts: []string{}}, composes: map[uint64]*Compose{}, bodies: map[string]mail.Body{}, bodyErrors: map[string]string{}, loading: map[string]bool{}, busy: map[string]bool{}, journal: []any{}, requests: []UIRequest{}}
+	s := &Session{ctx: ctx, cancel: cancel, Store: st, secrets: platform.NewSecrets(root, demo), remote: protocol.Network{}, demo: demo, accountLocks: map[string]*sync.Mutex{}, accountBusy: map[string]int{}, prefs: defaultPrefs(), view: View{Scope: Scope{Kind: "allInboxes"}, Messages: []mail.Message{}, Rows: []Row{}, Selected: []string{}}, status: sessionProgress{Text: "就绪", Errors: [][2]string{}}, composes: map[uint64]*Compose{}, bodies: map[string]mail.Body{}, bodyErrors: map[string]string{}, busy: map[string]bool{}, journal: []any{}, requests: []UIRequest{}}
 	if e = json.Unmarshal(commandJSON, &s.commands); e != nil {
 		cancel()
 		return nil, e
@@ -368,19 +374,19 @@ func (s *Session) account(id string) (mail.Account, error) {
 // touch 增加快照版本，供所有界面窗口共同观察。
 func (s *Session) touch() {
 	s.status.Revision++
-	s.status.Composes = len(s.composes)
-	s.status.Update = &s.update
-	s.status.Busy = len(s.busy) > 0
-	s.status.BusyTasks = []string{}
-	for task := range s.busy {
-		s.status.BusyTasks = append(s.status.BusyTasks, task)
-	}
-	sort.Strings(s.status.BusyTasks)
-	s.status.BusyAccounts = []string{}
-	for a := range s.accountBusy {
-		s.status.BusyAccounts = append(s.status.BusyAccounts, a)
-	}
-	sort.Strings(s.status.BusyAccounts)
+}
+
+// statusView 在会话锁内从当前任务生成对外状态，空集合也要输出 JSON 数组。
+func (s *Session) statusView() Status {
+	v := Status{sessionProgress: s.status}
+	v.Composes = len(s.composes)
+	v.Update = &s.update
+	v.Busy = len(s.busy) > 0
+	v.BusyTasks = slices.AppendSeq([]string{}, maps.Keys(s.busy))
+	v.BusyAccounts = slices.AppendSeq([]string{}, maps.Keys(s.accountBusy))
+	slices.Sort(v.BusyTasks)
+	slices.Sort(v.BusyAccounts)
+	return v
 }
 
 // errStatus 将后台错误纳入可见状态。
@@ -640,6 +646,7 @@ func (s *Session) Snapshot() json.RawMessage {
 	for _, c := range s.composes {
 		// 预览中的 CID 映射只写入快照副本，发送仍保留原 HTML 和内联附件。
 		view := *c
+		view.AIBusy = s.busy[c.aiTask()]
 		if c.Quote != nil {
 			quote := *c.Quote
 			body := readerBody(mail.Body{HTML: &quote.HTML, Attachments: quote.Inline})
@@ -652,10 +659,12 @@ func (s *Session) Snapshot() json.RawMessage {
 	}
 	sort.Slice(composes, func(i, j int) bool { return composes[i].ID < composes[j].ID })
 	var current any
-	if s.view.Focused != nil {
-		current = s.messageResult(*s.view.Focused)
+	if k, err := s.focusedKey(nil); err == nil {
+		if meta, err := s.findMeta(k); err == nil {
+			current = s.messageResult(meta)
+		}
 	}
-	v := Params{"revision": s.status.Revision, "accounts": s.Store.Accounts, "folders": s.Store.Folders, "view": s.view, "counts": s.counts, "message": current, "composes": composes, "prefs": s.prefs, "status": s.status, "requests": s.requests, "aiReply": s.aiReply, "aiGroupSummary": s.aiGroupSummary, "aiTranslation": s.aiTranslation, "aiJunk": s.aiJunk, "calendar": s.calendar, "invoice": s.invoice, "update": s.update, "demo": s.demo}
+	v := Params{"revision": s.status.Revision, "accounts": s.Store.Accounts, "folders": s.Store.Folders, "view": s.view, "counts": s.counts, "message": current, "composes": composes, "prefs": s.prefs, "status": s.statusView(), "requests": s.requests, "aiReply": s.aiReply, "aiGroupSummary": s.aiGroupSummary, "aiTranslation": s.aiTranslation, "aiJunk": s.aiJunk, "calendar": s.calendar, "invoice": s.invoice, "update": s.update, "demo": s.demo}
 	b, _ := json.Marshal(v)
 	return b
 }
@@ -800,38 +809,17 @@ func (s *Session) refresh() error {
 }
 
 // messageResult 形成 message.get 的加载状态响应。
-func (s *Session) messageResult(key string) Params {
-	out := Params{"state": "missing", "body": nil}
-	k, e := mail.ParseKey(key)
-	if e != nil {
-		return out
-	}
-	idx, e := s.Store.Index(k.Account, k.Folder)
-	if e == nil {
-		for _, m := range idx.Messages {
-			if m.Key == k {
-				out["meta"] = protocol.DecodeMetadata(m)
-				break
-			}
-		}
-	}
-	if b, ok := s.bodies[key]; ok {
-		out["body"] = readerBody(b)
+func (s *Session) messageResult(meta mail.Message) Params {
+	out := Params{"state": "missing", "body": nil, "meta": meta}
+	if body, err := s.loadBody(meta.Key); err == nil {
+		out["body"] = readerBody(body)
 		out["state"] = "ready"
 		return out
 	}
-	if raw, e := s.Store.Raw(k); e == nil {
-		if b, e := protocol.Parse(raw); e == nil {
-			s.bodies[key] = b
-			out["body"] = readerBody(b)
-			out["state"] = "ready"
-			return out
-		} else {
-			s.bodyErrors[key] = e.Error()
-		}
-	}
-	if s.loading[key] {
+	key := meta.Key.String()
+	if s.busy["body:"+key] {
 		out["state"] = "loading"
+		return out
 	}
 	if e, ok := s.bodyErrors[key]; ok {
 		out["state"] = "failed"

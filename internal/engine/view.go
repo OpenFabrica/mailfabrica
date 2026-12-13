@@ -342,7 +342,8 @@ func (s *Session) folderMessages(id string, p Params) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return nil, s.launch("folder.mutate:"+account, func(ctx context.Context) (any, error) {
+	task := "folder.mutate:" + account
+	err = s.launch(task, func(ctx context.Context) (any, error) {
 		// 将远端错误作为结果传回，使部分成功时仍能重新同步真实状态。
 		return s.remote.ChangeFolder(ctx, a, password, folder, op, dest), nil
 	}, func(result any) error {
@@ -352,4 +353,8 @@ func (s *Session) folderMessages(id string, p Params) (any, error) {
 		}
 		return syncErr
 	}, account)
+	if err != nil || id != "folder.deleteMessages" {
+		return nil, err
+	}
+	return Params{"task": task, "revision": s.status.Revision}, nil
 }

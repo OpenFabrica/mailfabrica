@@ -189,12 +189,13 @@ func (s *Session) messageCommand(id string, p Params) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		if _, e = s.findMeta(k); e != nil {
+		meta, e := s.findMeta(k)
+		if e != nil {
 			return nil, e
 		}
 		switch id {
 		case "message.get":
-			return s.messageResult(k.String()), nil
+			return s.messageResult(meta), nil
 		case "message.open":
 			return nil, s.openBody(k)
 		case "message.raw":
@@ -204,13 +205,9 @@ func (s *Session) messageCommand(id string, p Params) (any, error) {
 			}
 			return string(raw), nil
 		case "message.saveAttachment":
-			result := s.messageResult(k.String())
-			if result["state"] != "ready" {
+			b, err := s.loadBody(k)
+			if err != nil {
 				return nil, fmt.Errorf("请先下载邮件正文")
-			}
-			b, ok := result["body"].(mail.Body)
-			if !ok {
-				return nil, fmt.Errorf("正文无效")
 			}
 			index := number(p, "index", -1)
 			if index < 0 || index >= len(b.Attachments) {
@@ -527,11 +524,20 @@ func (s *Session) applyFlags(actions []mutation, revert bool) (bool, error) {
 
 // loadBody 获取用于回复/转发的本地 MIME 正文。
 func (s *Session) loadBody(k mail.Key) (mail.Body, error) {
-	_ = s.messageResult(k.String())
-	b, ok := s.bodies[k.String()]
-	if !ok {
+	key := k.String()
+	if b, ok := s.bodies[key]; ok {
+		return b, nil
+	}
+	raw, err := s.Store.Raw(k)
+	if err != nil {
 		return mail.Body{}, fmt.Errorf("正文尚未下载，请先打开邮件")
 	}
+	b, err := protocol.Parse(raw)
+	if err != nil {
+		s.bodyErrors[key] = err.Error()
+		return mail.Body{}, err
+	}
+	s.bodies[key] = b
 	return b, nil
 }
 
