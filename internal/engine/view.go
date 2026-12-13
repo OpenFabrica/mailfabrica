@@ -11,7 +11,7 @@ import (
 func (s *Session) viewCommand(id string, p Params) (any, error) {
 	switch id {
 	case "mail.sync":
-		return s.startSync(str(p, "account"))
+		return s.startSyncMode(str(p, "account"), boolean(p, "inboxOnly", false))
 	case "folder.list":
 		out := []mail.Folder{}
 		for account, folders := range s.Store.Folders {

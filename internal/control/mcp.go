@@ -18,6 +18,7 @@ type Backend struct {
 	Session   *engine.Session
 	Port      int
 	CacheRoot string
+	FetchRoot string
 }
 
 // Call 使用同一稳定 JSON 行协议，并在无窗口入口等待后台任务。
@@ -153,6 +154,14 @@ func (b Backend) tools() []map[string]any {
 		}
 	}
 	out := []map[string]any{toolSchema("mail_execute", "执行任意 MailFabrica 命令；使用 mail_commands 查看完整参数。", map[string]any{"command": stringProp, "params": map[string]any{"type": "object"}}, []string{"command"}), toolSchema("mail_commands", "查询命令目录及可用性。", map[string]any{"search": stringProp}, []string{})}
+	fetch := toolSchema("mail_fetch_new", "主动同步收件箱，返回本次新增的邮件摘要和 key，按日期从新到旧。不会标为已读。", map[string]any{
+		"account": map[string]any{"type": "string", "minLength": 1, "description": "mail_accounts 返回的账户 id，省略时检查所有账户"},
+		"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+	}, []string{})
+	if b.FetchRoot != "" {
+		return []map[string]any{fetch}
+	}
+	out = append(out, fetch)
 	for name, description := range map[string]string{"mail_accounts": "列出账户，不包含凭据。", "mail_folders": "列出文件夹。", "mail_list": "列出邮件。", "mail_read": "下载并阅读邮件正文。", "mail_search": "搜索本地邮件。", "mail_send": "发送邮件，收件人和正文必须由调用方提供。", "mail_status": "查询后台状态。"} {
 		out = append(out, toolSchema(name, description, props, []string{}))
 	}
@@ -166,6 +175,12 @@ func (b Backend) tools() []map[string]any {
 func (b Backend) callTool(name string, p map[string]any) (json.RawMessage, error) {
 	if p == nil {
 		p = map[string]any{}
+	}
+	if b.FetchRoot != "" {
+		if name != "mail_fetch_new" {
+			return nil, fmt.Errorf("仅允许主动收信")
+		}
+		return fetchLocal(b.FetchRoot, p)
 	}
 	if b.CacheRoot != "" {
 		switch name {
@@ -187,6 +202,8 @@ func (b Backend) callTool(name string, p map[string]any) (json.RawMessage, error
 		return b.Execute(id, params)
 	case "mail_commands":
 		return b.Call("engine.commands", p)
+	case "mail_fetch_new":
+		return b.fetchNew(p)
 	case "mail_accounts":
 		return b.Execute("account.list", p)
 	case "mail_folders":

@@ -511,7 +511,7 @@
       "Mail"
     ],
     "shortcut": "F5",
-    "params": "{account?}",
+    "params": "{account?, inboxOnly?}",
     "query": false,
     "gate": "has_account"
   },

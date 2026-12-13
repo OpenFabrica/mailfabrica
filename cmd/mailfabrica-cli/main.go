@@ -26,7 +26,7 @@ type options struct {
 // parse 将全局选项和子命令选项归一化，未知选项明确报错。
 func parse(args []string) (options, error) {
 	o := options{values: map[string][]string{}, flags: map[string]bool{}}
-	bools := map[string]bool{"cache-only": true, "json": true, "unread": true, "flat": true, "password-stdin": true, "no-verify": true}
+	bools := map[string]bool{"fetch-only": true, "cache-only": true, "json": true, "unread": true, "flat": true, "password-stdin": true, "no-verify": true}
 	values := map[string]bool{"account": true, "folder": true, "limit": true, "offset": true, "search": true, "to": true, "cc": true, "bcc": true, "subject": true, "body": true, "body-file": true, "attach": true, "password": true, "name": true, "login": true, "imap": true, "smtp": true}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -82,7 +82,7 @@ func run(args []string) error {
 		return e
 	}
 	if len(o.args) == 0 {
-		fmt.Println("mailfabrica-cli [--demo | --control PORT | --cache-only] [--data DIR] accounts|account|sync|folders|list|read|search|send|commands|exec|mcp|version")
+		fmt.Println("mailfabrica-cli [--demo | --control PORT | --cache-only | --fetch-only] [--data DIR] accounts|account|sync|folders|list|read|search|send|commands|exec|mcp|version")
 		return nil
 	}
 	if o.args[0] == "version" {
@@ -90,7 +90,15 @@ func run(args []string) error {
 		return nil
 	}
 	backend := control.Backend{Port: o.port}
-	if o.flags["cache-only"] {
+	if o.flags["fetch-only"] {
+		if o.args[0] != "mcp" || o.demo || o.port != 0 || o.flags["cache-only"] {
+			return fmt.Errorf("--fetch-only 仅用于独立的 mcp 收信入口")
+		}
+		backend.FetchRoot, e = engine.DataRoot(o.data)
+		if e != nil {
+			return e
+		}
+	} else if o.flags["cache-only"] {
 		if o.demo || o.port != 0 {
 			return fmt.Errorf("--cache-only 不能与 --demo 或 --control 同用")
 		}

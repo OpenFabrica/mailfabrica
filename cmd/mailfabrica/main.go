@@ -61,11 +61,11 @@ func run() error {
 		}
 		defer os.RemoveAll(root)
 	}
-	session, e := engine.New(root, *demo)
+	session, closeSession, e := control.OpenDesktop(root, *demo)
 	if e != nil {
 		return e
 	}
-	defer session.Close()
+	defer closeSession()
 	executable, err := os.Executable()
 	if err != nil {
 		return err

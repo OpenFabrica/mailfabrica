@@ -9,6 +9,7 @@ stdin/stdout 上按行分隔的 JSON-RPC 2.0，当前 Go 服务器返回协议�
 | 模式 | 命令 | 驱动什么 |
 |---|---|---|
 | 无界面（默认） | `mailfabrica-cli mcp [--data DIR] [--demo]` | 进程内的引擎会话，没有窗口。收信、发信、下载正文会等到完成再返回。 |
+| 主动收信（macOS） | `mailfabrica-cli mcp --fetch-only [--data DIR]` | 只开放 `mail_fetch_new`，自动协调桌面和无界面执行 |
 | 只读缓存 | `mailfabrica-cli mcp --cache-only [--data DIR]` | 只查询已有缓存，桌面可照常运行。 |
 | 远程 | `mailfabrica-cli mcp --control 7981` | 用 `mailfabrica --control 7981` 启动的桌面程序（回环 TCP JSON 行，见 [control-protocol.md](control-protocol.md)）。 |
 
@@ -64,6 +65,7 @@ JSON 配置（`.mcp.json`、Claude Desktop、其他客户端）：
 | `mail_commands` | `search?` | 全部命令的 id、标签、参数说明、当前是否可用 |
 | `mail_accounts` | — | 账户列表（不含密码） |
 | `mail_folders` | `account` | 文件夹、角色、未读数、总数 |
+| `mail_fetch_new` | `account?`, `limit?` | 主动同步收件箱，等待完成后返回本次新增的邮件摘要。默认所有账户、最多 20 封 |
 | `mail_list` | `account?`, `folder?`, `limit?`, `unreadOnly?`, `group?` | 邮件列表，新的在前；给 `account` 不给 `folder` 时是收件箱；都不给是当前视图。`group: true` 时按主题归类，结果在 `rows` 里（每行有封数、未读数、发件人、全部 `keys` 和最新一封 `message`），`limit` 按行算 |
 | `mail_read` | `key` | 邮件头 + 正文文本 + 附件列表；本地没有正文时先下载 |
 | `mail_search` | `query`, `limit?` | 在当前范围搜索（文件夹范围会搜该账户全部文件夹）；保留原搜索词和选中项 |
@@ -83,6 +85,31 @@ AI 助手、发票导出和日历没有单独的工具，用 `mail_execute` 调�
 结果是一个文本块，内容为 JSON；工具执行失败、未知工具或参数错误通过 `isError: true` 返回可读信息。JSON 格式错误是 `-32700`；未知方法是 `-32601`。
 
 当前 Go 服务器公开 tools 能力，不提供 resources 或 prompts。命令发现使用 `mail_commands`，状态使用 `mail_status`。
+
+## 主动收取新邮件
+
+Kairos 在 macOS 上调用 `mailfabrica-cli mcp --fetch-only`。此入口只接受 `mail_fetch_new`，不可与 `--demo`、`--control` 或 `--cache-only` 混用。请同时更新 CLI 和桌面应用，旧版桌面不会持有邮箱目录锁。
+
+桌面运行时持有邮箱目录的写锁，在私有目录 `.ipc` 建立 `fetch.sock`。该 Unix 套接字只接收收信参数，不开放任意命令或 TCP 端口。CLI 取得锁后才可自行创建一次性会话。若锁被占用且桌面无法响应，本轮收信报错，不再创建第二个引擎。原有无界面模式仍须避免与桌面共用数据目录。
+
+不打开桌面程序也可以收信。启动 `mailfabrica-cli mcp` 后，调用以下工具。省略 `account` 时检查所有账户，也可以传入 `mail_accounts` 返回的账户 id。
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"mail_fetch_new","arguments":{"limit":10}}}
+```
+
+```mermaid
+flowchart LR
+    A[记录收件箱已有邮件标识] --> B[调用 mail.sync 快速收信]
+    B --> C{同步完成}
+    C -->|成功| D[比较标识并按日期降序返回新增邮件]
+    C -->|失败或超时| E[返回 isError]
+```
+
+- 新邮件按本次同步前后的本地收件箱差集计算。标识包含账户、文件夹、UIDVALIDITY 和 UID。首次同步、补齐历史邮件或服务器重置 UIDVALIDITY 时，可能包含较早的邮件。之前已经同步的未读邮件请用 `mail_list` 加 `unreadOnly` 查询。
+- `total` 是本次新增总数。`messages` 包含发件人、主题、日期、可用的预览、标记和 `key`。需要完整正文时再用 `mail_read`，它会沿用打开邮件时的已读设置。收信本身不选中邮件，也不标记已读。
+- `limit` 为 1 到 100 的整数，只限制返回条数。`hasMore` 为真时，其余邮件已进入本地列表，请用 `mail_list` 查看。再次调用会发起新一轮收信，不会重放上一批。没有新邮件时返回 `{"total":0,"messages":[],"hasMore":false}`。
+- 同步失败时返回错误，已落盘的邮件仍可通过列表读取。桌面正在运行时使用已配置的 `--control` 模式，避免并行启动两个同步引擎。旧版桌面可能执行完整同步。`--cache-only` 不提供主动收信能力。
 
 ## 会话示例
 

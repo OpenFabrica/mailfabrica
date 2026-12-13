@@ -116,9 +116,7 @@ func TestQuickSyncPreservesOtherFolders(t *testing.T) {
 	const account = "demo-mailfabrica-dev"
 	r.Put(account, "INBOX", 100, []byte("Subject: inbox\r\n\r\ninbox"), mail.Flags{})
 	r.Put(account, "Archive", 101, []byte("Subject: archive\r\n\r\narchive"), mail.Flags{})
-	s.mu.Lock()
-	_, err := s.startSyncMode(account, true)
-	s.mu.Unlock()
+	_, err := s.Execute("mail.sync", marshalParams(Params{"account": account, "inboxOnly": true}))
 	if err != nil {
 		t.Fatal(err)
 	}

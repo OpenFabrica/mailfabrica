@@ -180,6 +180,17 @@ func defaultPrefs() Params {
 
 // New 创建独立会话；demo 只使用调用方提供的演示数据目录。
 func New(root string, demo bool) (*Session, error) {
+	s, err := NewManual(root, demo)
+	if err != nil {
+		return nil, err
+	}
+	s.wg.Add(1)
+	go s.autoSync()
+	return s, nil
+}
+
+// NewManual 打开一次性收信会话，不启动定时同步或 IDLE。调用方负责关闭会话。
+func NewManual(root string, demo bool) (*Session, error) {
 	st, e := store.Open(root)
 	if e != nil {
 		return nil, e
@@ -235,8 +246,6 @@ func New(root string, demo bool) (*Session, error) {
 		cancel()
 		return nil, e
 	}
-	s.wg.Add(1)
-	go s.autoSync()
 	return s, nil
 }
 
@@ -608,7 +617,7 @@ func redacted(p Params) Params {
 // validateParams 拒绝常用参数类型错误，避免依赖零值静默改变行为。
 func validateParams(id string, p Params) error {
 	numeric := map[string]bool{"id": strings.HasPrefix(id, "compose.") || id == "ai.compose" || id == "ai.accept" || id == "ai.dismiss", "limit": true, "offset": true, "index": true, "start": true, "end": true, "imapPort": true, "smtpPort": true}
-	bools := map[string]bool{"verify": true, "read": true, "flagged": true, "extend": true, "open": id == "view.select", "selected": id == "view.select", "rich": true, "group": id == "message.list", "unreadOnly": true, "force": true}
+	bools := map[string]bool{"inboxOnly": id == "mail.sync", "verify": true, "read": true, "flagged": true, "extend": true, "open": id == "view.select", "selected": id == "view.select", "rich": true, "group": id == "message.list", "unreadOnly": true, "force": true}
 	for k, v := range p {
 		if numeric[k] {
 			n, ok := v.(float64)
