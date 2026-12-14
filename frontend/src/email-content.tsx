@@ -1,5 +1,5 @@
 import { MailBodyLoading } from "./mail-body-loading";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Body } from "./types";
 import { t } from "./i18n";
 import { openExternal } from "./api";
@@ -101,78 +101,88 @@ export function EmailContent({
   onLinkError?: (message: string) => void;
   showLoading?: boolean;
 }) {
+  const source = useMemo(
+    () => emailDocument({ html, text }, remoteImages, dark, quoted),
+    [html, text, remoteImages, dark, quoted],
+  );
+  return (
+    <EmailFrame
+      key={source}
+      source={source}
+      title={title}
+      quoted={quoted}
+      onLinkError={onLinkError}
+      showLoading={showLoading}
+    />
+  );
+}
+
+// EmailFrame 持有单份正文文档的加载状态和 DOM 监听。
+function EmailFrame({
+  source,
+  title,
+  quoted,
+  onLinkError,
+  showLoading,
+}: {
+  source: string;
+  title: string;
+  quoted: boolean;
+  onLinkError?: (message: string) => void;
+  showLoading: boolean;
+}) {
   const cleanup = useRef<(() => void) | undefined>(undefined);
   const frame = useRef<HTMLIFrameElement>(null);
   const preparedDocument = useRef<Document | null>(null);
   const [loaded, setLoaded] = useState(0);
   const [height, setHeight] = useState(180);
-  const [readySource, setReadySource] = useState<string | null>(null);
-  const source = useMemo(
-    () => emailDocument({ html, text }, remoteImages, dark, quoted),
-    [html, text, remoteImages, dark, quoted],
-  );
-  // prepareDocument 在 DOM 就绪时建立链接代理和尺寸监听，不等待远程图片。
-  const prepareDocument = useCallback(
-    (doc: Document) => {
-      if (!doc.body || doc.body.dataset.mfBody !== "ready") return;
-      if (showLoading) setReadySource(source);
-      if (preparedDocument.current === doc) return;
-      cleanup.current?.();
-      preparedDocument.current = doc;
-      if (frame.current?.parentElement)
-        frame.current.parentElement.scrollTop = 0;
-      setLoaded((value) => value + 1);
-      // 正文没有脚本权限；由宿主监听链接点击并交给系统浏览器，不让 iframe 自行开新窗口。
-      const navigate = (event: MouseEvent) => {
-        const anchor = (event.target as Element | null)?.closest?.("a[href]");
-        if (!anchor) return;
-        const raw = anchor.getAttribute("href")?.trim() || "";
-        if (raw.startsWith("#")) return;
-        event.preventDefault();
-        if (event.type === "auxclick" && event.button !== 1) return;
-        const url = emailLink(raw);
-        if (!url) {
-          onLinkError?.(t("已阻止不安全链接"));
-          return;
-        }
-        void openExternal(url).catch(() => onLinkError?.(t("无法打开链接")));
-      };
-      doc.addEventListener("click", navigate, true);
-      doc.addEventListener("auxclick", navigate, true);
-      let observer: ResizeObserver | undefined;
-      const resize = () => {
-        const measured =
-          Math.ceil(doc.body.getBoundingClientRect().height) +
-          (quoted ? 24 : 0);
-        setHeight(Math.max(160, quoted ? Math.min(10000, measured) : measured));
-      };
-      // iframe 随正文撑开，由外层接收滚轮，避开 WebKit 禁脚本文档的嵌套滚动问题。
-      observer = new ResizeObserver(resize);
-      observer.observe(doc.body);
-      resize();
-      cleanup.current = () => {
-        observer?.disconnect();
-        doc.removeEventListener("click", navigate, true);
-        doc.removeEventListener("auxclick", navigate, true);
-      };
-    },
-    [source, showLoading, quoted, onLinkError],
-  );
-  useEffect(() => () => cleanup.current?.(), []);
-  useEffect(() => {
-    if (!showLoading) return;
-    let request = 0;
-    const check = () => {
-      const doc = frame.current?.contentDocument;
-      // DOM 排版可用后即显示，不等待慢速远程图片触发 iframe load。
-      if (doc?.body?.dataset.mfBody === "ready" && doc.readyState !== "loading")
-        prepareDocument(doc);
-      else request = requestAnimationFrame(check);
+
+  // WebKit 的 DOM 可读时正文仍可能空白；等实际正文触发 load 后再撤掉提示。
+  function prepareDocument(doc: Document) {
+    if (
+      doc.body?.dataset.mfBody !== "ready" ||
+      preparedDocument.current === doc
+    )
+      return;
+    cleanup.current?.();
+    preparedDocument.current = doc;
+    if (frame.current?.parentElement) frame.current.parentElement.scrollTop = 0;
+    setLoaded((value) => value + 1);
+    // 正文没有脚本权限；由宿主监听链接点击并交给系统浏览器，不让 iframe 自行开新窗口。
+    const navigate = (event: MouseEvent) => {
+      const anchor = (event.target as Element | null)?.closest?.("a[href]");
+      if (!anchor) return;
+      const raw = anchor.getAttribute("href")?.trim() || "";
+      if (raw.startsWith("#")) return;
+      event.preventDefault();
+      if (event.type === "auxclick" && event.button !== 1) return;
+      const url = emailLink(raw);
+      if (!url) {
+        onLinkError?.(t("已阻止不安全链接"));
+        return;
+      }
+      void openExternal(url).catch(() => onLinkError?.(t("无法打开链接")));
     };
-    request = requestAnimationFrame(check);
-    return () => cancelAnimationFrame(request);
-  }, [source, showLoading, prepareDocument]);
-  const loading = showLoading && readySource !== source;
+    doc.addEventListener("click", navigate, true);
+    doc.addEventListener("auxclick", navigate, true);
+    let observer: ResizeObserver | undefined;
+    const resize = () => {
+      const measured =
+        Math.ceil(doc.body.getBoundingClientRect().height) + (quoted ? 24 : 0);
+      setHeight(Math.max(160, quoted ? Math.min(10000, measured) : measured));
+    };
+    // iframe 随正文撑开，由外层接收滚轮，避开 WebKit 禁脚本文档的嵌套滚动问题。
+    observer = new ResizeObserver(resize);
+    observer.observe(doc.body);
+    resize();
+    cleanup.current = () => {
+      observer?.disconnect();
+      doc.removeEventListener("click", navigate, true);
+      doc.removeEventListener("auxclick", navigate, true);
+    };
+  }
+  useEffect(() => () => cleanup.current?.(), []);
+  const loading = showLoading && loaded === 0;
   return (
     <div
       className={`email-frame ${quoted ? "quoted" : ""}`}
@@ -180,28 +190,19 @@ export function EmailContent({
     >
       {loading && <MailBodyLoading />}
       <iframe
-        key={`frame:${source}`}
         ref={frame}
         aria-hidden={loading}
         title={title}
         sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
         referrerPolicy="no-referrer"
         srcDoc={source}
-        style={{
-          height,
-          visibility: loading ? "hidden" : undefined,
-        }}
+        style={{ height, visibility: loading ? "hidden" : undefined }}
         onLoad={(event) => {
           const doc = event.currentTarget.contentDocument;
           if (doc) prepareDocument(doc);
         }}
       />
-      <EmailLinks
-        key={`links:${source}`}
-        frame={frame}
-        loaded={loaded}
-        onError={onLinkError}
-      />
+      <EmailLinks frame={frame} loaded={loaded} onError={onLinkError} />
     </div>
   );
 }
